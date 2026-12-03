@@ -65,9 +65,10 @@ behind clean interfaces.
   on the bridge. Control = JSON text frames; audio = raw binary frames.
 - **Wire audio codec: 16 kHz mono 16-bit PCM** for v1 (no device encoder,
   matches the mic/speaker pipeline, ~256 kbps is fine on a LAN). Opus later.
-- **Discovery: mDNS with a hardcoded fallback.** The bridge advertises an
-  `_clawlexa._tcp` service (Bonjour/zeroconf) and the device discovers it by
-  service type at boot — so the bridge's LAN IP can change without reflashing.
+- **Discovery: mDNS with a hardcoded fallback.** The bridge advertises a
+  service (Bonjour/zeroconf) and the device discovers it by type at boot —
+  so the bridge's LAN IP can change without reflashing.
+  Legacy uses `_clawlexa._tcp`; protected discovery is separate (§4a).
   If discovery finds nothing (mDNS off, or `zeroconf` not installed on the host),
   the device falls back to the Kconfig `BRIDGE_HOST:BRIDGE_PORT`. WiFi creds stay
   in Kconfig for v1 (movable to NVS). Re-discovery happens on reboot (pairs with
@@ -86,7 +87,31 @@ behind clean interfaces.
 **Status: proposed technical specification; approval required before code.**
 The protected transport, loopback default, exact tool permissions, preserved
 remote listening, resource bounds, audio cleanup and reconnect fixes are selected.
-The concrete interfaces and limits below are proposed for approval together.
+The revised concrete interfaces, limits and validation below require approval.
+
+### Delivery and approval checkpoints
+
+- **Series A: bridge-only fixes, then review.** Implement strict tool/context/
+  memory policy, loopback/insecure-bind flags, Python protocol/audio validation,
+  hello-before-attachment, connection/backlog limits and lifecycle/privacy fixes.
+  Keep the current firmware's legacy hello and PCM exchange working. Do not
+  change firmware, add WSS/token mode or change discovery in A, except suppressing
+  loopback advertisements.
+- **Series B: WSS and firmware.** After A is delivered and the user explicitly
+  authorizes continuation, add bridge TLS/token authentication, protected
+  discovery, firmware identity/parser/readiness changes and WiFi recovery.
+  Do not begin B merely because its design appears in this spec.
+- The rules below describe the completed A+B state. In A, apply bridge-side
+  rules that need no TLS/token or new firmware. A's active slot is validated
+  legacy hello, not an authenticated board; report that limitation explicitly.
+- Deliver each series as separate local commits with its own ordered inline
+  Git-format patches, tests and remaining operator steps on the same branch.
+  Stop for the user's review between the series. Neither checkpoint authorizes
+  deployment, private-script edits, production-credential generation or
+  reflashing.
+- This revised spec needs approval before A starts. A's later delivery must
+  state which B protections are still absent, including microphone protection
+  against a rogue mDNS responder and the firmware substring-parser fix.
 
 ### Behavior and migration
 
@@ -115,6 +140,24 @@ The concrete interfaces and limits below are proposed for approval together.
   dates and configured server name. The name is independent of the discovered
   address, so mDNS may return an IP without changing the expected identity.
   Do not use system-wide CA trust, trust-on-first-use or skip-name verification.
+- With a router, terminate TLS at each board's bridge, not at the router.
+  Keep the router a raw TCP pipe with source-IP backend selection. The token is
+  encrypted and cannot select a backend before bridge decryption. Do not replace
+  source-IP routing, parse TLS in the router or introduce shared-room dispatch.
+- Run legacy and protected router listeners on distinct configurable external
+  ports, forwarding to separate plaintext and TLS loopback bridge processes.
+  During migration keep a board on one path at a time. Each bridge validates
+  its own board token; an accidental cross-room route must fail closed.
+- Advertise protected listeners only as `_clawlexa-tls._tcp`, never under the
+  legacy `_clawlexa._tcp` base type. Do not use a different instance name or a
+  subtype still visible to the old base-type browse as the separation boundary.
+  The private router advertises its external port; forwarded bridges retain
+  `--no-mdns`.
+- Protected firmware queries only the protected service type and ignores records
+  whose port differs from `CLAWLEXA_BRIDGE_PORT`. Its configured-host fallback
+  uses that same port and WSS verification. Failure never triggers a legacy
+  service query, legacy port or plaintext connection. Spoofed secure records can
+  deny service, but cannot establish trust.
 - Configure a time source explicitly, normally a LAN SNTP server. Wait at most
   15 s per clock-readiness attempt, then retry with the network recovery loop;
   do not disable date checks when time is unavailable. There is no public NTP
@@ -127,6 +170,11 @@ The concrete interfaces and limits below are proposed for approval together.
   authorized, and enable WSS on that board's bridge. Use separate listeners for
   a staged migration. Never accept unauthenticated clients on a protected port.
   Wider-bind flags and firmware protection cannot be transparent changes.
+- Before rollout, the operator records a target plaintext-listener removal date.
+  Retire the legacy listener and its advertisement after all boards pass the
+  protected checks. Do not enforce an automatic cutoff before authorized
+  reflashing; a missed target requires an explicit operator decision. Old
+  firmware remains vulnerable to a rogue legacy responder until migrated.
 
 ### Handshake, protocol and admission
 
@@ -183,16 +231,53 @@ The concrete interfaces and limits below are proposed for approval together.
   require explicit names. Reject wildcard, server-prefix and scoped permission
   expressions in strict mode. Exact naming does not prove a tool is read-only.
 - Use the SDK's built-in tool selection to expose only named built-ins, default
-  permission mode, and a `PreToolUse` deny guard for every unnamed tool, including
-  MCP tools. `allowed_tools` alone is not a security allowlist. The guard also
-  applies to warm-up, memory turns and delegated calls.
-- Retain trusted project context loading, but do not inherit user-wide settings
-  in strict mode. Trusted host configuration, MCP executables and the SDK itself
-  remain outside this tool-permission boundary; this is not an OS sandbox.
+  permission mode, and an SDK-options `PreToolUse` hook that denies every unnamed
+  call, including MCP tools. `allowed_tools` is auto-approval, not a security
+  allowlist. `can_use_tool` alone is insufficient because auto-approved calls
+  can bypass it. Install the guard in code, not in loaded settings files.
+  Malformed input or validation errors return denial, never permission deferral.
+- Set `setting_sources=[]`. Do not load project/user settings, plugins, their
+  hooks or additional MCP configuration. Pass only explicitly selected MCP
+  servers that own an exact granted `mcp__SERVER__TOOL` name. Match the configured
+  server key, not an arbitrary string prefix; reject ambiguous/invalid grants.
+  Connected servers may expose other tools, but the guard must deny those calls.
+- Disable delegation in strict mode. Do not populate `agents` or load agent
+  definitions. Reject grants for delegation tools, including `Task` and `Agent`,
+  and deny their execution even if a request otherwise appears named.
+- Add repeatable `--context-file PATH` for explicit persona/context text.
+  Resolve relative paths from `--brain-cwd` (or the process directory if unset),
+  read UTF-8 at startup and append contents to the system prompt in argument
+  order. Unreadable/invalid files fail startup. Do not interpret imports or load
+  adjacent settings, hooks, agents or MCP files. Automatic CLAUDE.md loading is
+  disabled; the operator can name that file explicitly as text.
+- Build one guarded options policy for warm-up, ordinary turns and memory saves.
+  Keep context ordering stable across session restarts. Unsupported required SDK
+  hook/options behavior is a startup error, not a reason to disable the guard.
+- In strict mode, `Write` and `Edit` still require exact grants and may run only
+  while the driver executes the serialized `end_session()` memory-save turn,
+  including idle-save and shutdown. Deny them during warm-up and spoken replies.
+  The model cannot enter this phase through a prompt or a tool. Restore the
+  phase in a `finally` path on success, failure, timeout and cancellation.
+- Their `file_path` must be a nonempty string, resolved relative to the canonical
+  brain directory (`--brain-cwd`, or process directory if unset). Permit only
+  descendants of its canonical `memory/` directory.
+  Resolve existing symlinks and nonexisting-file parents; reject escapes through
+  `..`, symlinks or sibling-prefix paths. The memory root itself must remain
+  inside the canonical brain directory. Do not grant unscoped Write/Edit.
+- Validate memory configuration before starting: `--memory-prompt` in strict
+  mode requires explicit `Write` permission and a usable memory directory.
+  `Edit` and reads need separate explicit grants when the prompt uses them.
+  Log denied/failed memory saves as failures without content, rather than
+  claiming persistence from a model's acknowledgement.
+- Trusted administrative configuration, explicitly selected context, MCP
+  executables and SDK/CLI remain outside this boundary. Path checks assume no
+  hostile concurrent filesystem changes; they are not atomic OS sandboxing.
+  An independently granted shell or write-capable MCP tool has its own powers.
+  General prompt-injection prevention is out of scope.
 - `--legacy-broad-tools` explicitly restores the current built-in grants,
   `acceptEdits`, project/user settings and existing MCP permission expressions.
   Warn at startup. Document the private-launcher migration without editing it.
-  In strict mode, persona/memory lookups and writes need their explicit tools.
+  This compatibility mode does not provide the strict tool or memory boundary.
 - Keep at most eight pending transcripts, each at most 4096 UTF-8 bytes. Discard
   an oversized transcript before marking a reply owed. On queue overflow drop
   the oldest, retain the newest, and log only the count. Preserve ordered
@@ -239,6 +324,13 @@ The concrete interfaces and limits below are proposed for approval together.
   certificate revocation infrastructure, and protection from a compromised
   authorized bridge or a person speaking near a board. Leave low-risk historical
   addresses/entity/tool names in history; genericize remaining current examples.
+- Rejected alternatives: inherited project settings conflate persona with
+  executable policy; explicit context files preserve persona without that
+  inheritance. Delegation adds another permission surface and is disabled.
+  All-turn memory writes are broader than the selected save-only workflow.
+  Router TLS termination exposes plaintext inside the forwarding path; raw
+  passthrough keeps endpoint verification at each bridge. A single combined
+  implementation removes the selected bridge-first review checkpoint.
 - Deliver separate local commits and ordered inline Git-format patches on one
   branch. Do not push or open a PR. The local spec revision requires approval;
   its existence does not authorize implementation.
@@ -254,21 +346,38 @@ The concrete interfaces and limits below are proposed for approval together.
   Kconfig and CMake wiring. Extract parser, readiness/reassembly and retry
   decisions into pure C modules. Use the same JSON parser in host tests and
   firmware, not a test-only parser. Keep the C board's pinout unchanged.
-- Add bridge tests for real loopback WSS success, wrong token, untrusted/expired
-  certificate, wrong expected name, missing/late hello, pre-auth side effects,
-  protected-mode downgrade refusal, Origin rejection and active-device takeover.
-  Generate disposable certificates inside tests; do not contact a deployed host.
-- Add boundary tests for malformed/duplicate JSON, zero/negative/huge audio rates,
-  oversize messages, admission/backlog exhaustion, disconnect during pending
-  work, file cleanup on success/error/cancellation and content-log opt-in.
-  Include exact/unnamed tool calls, warm/memory calls, delegated-call guarding
-  and explicit legacy behavior with fake SDK/tool executors, not paid model calls.
-- Host C tests cover control-looking display text, fragmented/oversize controls,
-  invalid playback fields, pre-welcome mic/control suppression, fresh-handshake
-  recovery, cleared pending wakes and capped WiFi retry scheduling. Mocked IO
-  tests check TLS verification wiring and late-IP link startup.
-- Before implementation delivery, run bridge `.venv/bin/python -m pytest` from
-  `bridge/`; run `cmake -B firmware/tests/host/build -S firmware/tests/host`,
+- **A:** Add bridge tests for legacy hello/PCM compatibility, missing/late hello,
+  pre-hello side effects, active-slot takeover, malformed/duplicate JSON,
+  zero/negative/huge audio rates, oversize messages, admission/backlog exhaustion,
+  stale reconnect work, cleanup on success/error/cancellation and log-content
+  opt-in. Exercise the current firmware's actual v1 message shape.
+- **A:** With fake SDK/tool executors, deny unnamed `Bash`, `WebFetch`, delegation,
+  wrong-prefix MCP calls and server-level grants. Confirm empty settings, no
+  agents, filtered MCP servers and the same guard on warm/reply/memory/idle-save.
+  Confirm `acceptEdits` is absent. Test explicitly granted Write/Edit across
+  phases, traversal/symlink/sibling-prefix escapes, nonexistent-file parents and
+  phase reset after errors/cancellation. Test context loading without inherited
+  configuration and visible memory-save failure. No paid model calls.
+- **A:** Fake SDK tests prove policy decisions/options, not external CLI
+  enforcement. Add a local SDK-transport callback test that dispatches a
+  `PreToolUse` request to the installed hook. Record tested SDK/CLI versions and
+  inspect their hook/permission contract; report any enforcement gap rather than
+  claiming a fake proves real tool execution is contained.
+- **B:** Test real loopback WSS success, wrong token, untrusted/expired
+  certificates, wrong expected name, missing/late hello and pre-auth side
+  effects. Test downgrade refusal, Origin rejection and active-device takeover.
+  Send WSS through a disposable loopback TCP pipe to prove passthrough without
+  router TLS termination. Generate disposable certificates inside tests; do not
+  contact a deployed host.
+- **B:** Test distinct discovery types, protected-port filtering, no fallback
+  to legacy service/WS and wrong-backend token rejection. Preserve direct
+  protected-bridge use without a router and the explicit legacy path.
+- **B:** Host C tests cover control-looking display text, fragmented/oversize
+  controls, invalid playback fields, pre-welcome mic/control suppression,
+  fresh-handshake recovery, cleared pending wakes and capped WiFi retry
+  scheduling. Mocked IO tests check TLS verification wiring and late-IP startup.
+- For **each series**, run bridge `.venv/bin/python -m pytest` from `bridge/`.
+  For **B**, also run `cmake -B firmware/tests/host/build -S firmware/tests/host`,
   `cmake --build firmware/tests/host/build` and
   `ctest --test-dir firmware/tests/host/build --output-on-failure` from the root.
   Build both legacy and protected configurations with ESP-IDF v5.4 for ESP32-S3.
@@ -278,6 +387,11 @@ The concrete interfaces and limits below are proposed for approval together.
   to an untrusted responder, and recovery after AP/time-source outages.
   These physical checks are rollout prerequisites, not claims this sandbox can
   establish. Do not flash or contact a board to complete this work.
+- A's delivery includes the test results, exact local commits/patches, unresolved
+  B risks and operator-only launcher migration instructions. B's delivery adds
+  certificate/token/time provisioning, separate router listeners/advertisements,
+  per-board migration checks and the checklist for recording the legacy
+  retirement target before rollout.
 
 ## 5. MCP server surface
 
@@ -608,8 +722,9 @@ Nothing in here yet — created as each phase starts.
 
 - [ ] **Link and voice-path hardening** (§4a): protected WSS/token mode,
       explicit legacy migration, exact tool permissions, protocol/resource
-      bounds, transient audio and reconnect recovery. Technical spec awaits
-      approval; no deployment or board changes are authorized by this entry.
+      bounds, transient audio and reconnect recovery. Revised spec awaits
+      approval. Deliver A bridge-only fixes, then user review before B WSS and
+      firmware; neither delivery authorizes deployment or reflashing.
 - [x] **Phase 0** — repo + spec
 - [x] **Phase 1** — Hardware bring-up: display "hello" (LVGL/ST77916) + touch
       (CST816); play a WAV from flash through the speaker (PCM5101A DAC); capture
@@ -731,9 +846,9 @@ A single list to make easy to triage; each links to its section above.
 
 - [x] ~~Device↔bridge transport~~ → WebSocket (binary frames) (§4)
 - [x] ~~Audio codec on wire~~ → 16 kHz mono PCM for v1; Opus later (§4)
-- [x] ~~Device discovery / pairing~~ → mDNS (`_clawlexa._tcp`) with a Kconfig
-      hardcoded fallback locates the bridge, not its identity; WiFi creds still
-      Kconfig; BT/SoftAP later (§4)
+- [x] ~~Device discovery / pairing~~ → mDNS with a Kconfig fallback locates the
+      bridge, not its identity; separate legacy/protected types (§4a). WiFi
+      creds still Kconfig; BT/SoftAP later (§4)
 - [x] **Decided: protected link** → WSS with pinned bridge trust and a device
       token; explicit legacy mode, no protected-mode downgrade (§4a)
 - [x] **Decided: bridge bind default** → loopback; explicit insecure-LAN override
@@ -754,9 +869,17 @@ A single list to make easy to triage; each links to its section above.
       `wake_gate` unchanged (§7a)
 - [ ] Presence on the MCP surface (a `wait_for_event`) vs voice-driver-only (§7a)
 - [x] **Decided: voice tools** → exact named execution permissions by default,
-      built-ins explicitly granted, legacy broad-tools opt-in (§4a). Existing
-      holding lines cover slow lookups; further failure handling remains in
-      Phase 6d (§12).
+      SDK-level deny guard, no inherited settings/delegation, selected MCP
+      servers and explicit context files; legacy broad-tools opt-in (§4a).
+- [x] **Decided: memory writes** → explicit Write/Edit grants, canonical memory
+      directory only, driver-controlled memory-save phase only (§4a)
+- [x] **Decided: protected routing/discovery** → each bridge terminates TLS;
+      raw TCP router retains source-IP backend routing, with separate protected
+      and legacy ports/service types (§4a)
+- [x] **Decided: delivery order** → A bridge-only fixes, then review before
+      B WSS and firmware; local commits/inline patches, no deployment (§4a)
+- [x] **Decided: legacy retirement** → operator records target date before
+      rollout; retire plaintext after all boards pass protected checks (§4a)
 - [ ] Wake-word engine: microWakeWord vs ESP-Skainet (§7)
 - [ ] Actual wake word phrase (§7) — and how many, once Phase 4c has measured
       what the CPU budget allows
