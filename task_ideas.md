@@ -449,3 +449,19 @@ When a task is T5-only at face value, decompose it: list the device-free slices
   extracted — feed it canned probability sequences and assert the fire/no-fire
   boundary and the window behaviour, no board and no model needed. The table
   wiring compiles without hardware. Everything about *detection quality* is T5.
+
+### SEC-1 — Harden the legacy bridge without stranding old boards
+- **Anchor:** `c288e03` before the series A hardening PR.
+- **Prompt:** "Keep the current firmware's v1 hello and PCM exchange working,
+  while preventing pre-hello effects, takeover, stale reconnect work and unsafe
+  voice tool use. Make captured audio transient and require explicit LAN binds."
+- **Done-correctly:** strict bounded Python protocol parsing, one validated
+  active device, bounded admission/backlog, cancellation-safe worker-file
+  ownership, exact SDK tool policy and save-only canonical memory writes.
+  The operator guide names the legacy path and says WSS/device trust still
+  require separate firmware work. It never treats fake SDK or loopback tests
+  as physical microphone protection.
+- **Verification tier:** device-free Python host tests:
+  `cd bridge && .venv/bin/python -m pytest`, including `test_hardening.py` and
+  `test_voice_policy.py`. Real CLI tool execution and board behavior need
+  independent integration/device evidence.

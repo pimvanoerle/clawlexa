@@ -321,10 +321,11 @@ def test_warm_does_not_reprime_an_open_session():
     assert fc.queries == ["PRIME"]  # primed exactly once
 
 
-def test_end_session_saves_memory_then_closes():
+def test_end_session_saves_memory_then_closes(tmp_path):
     fc = FakeClient([[AssistantMessage([TextBlock("ok")])],   # the reply turn
                      [AssistantMessage([TextBlock("ok")])]])   # the memory-save turn
     brain = ClaudeSessionBrain(client_factory=lambda: fc,
+                               cwd=str(tmp_path), allowed_tools=["Write"],
                                memory_prompt="save to memory/{date}_voice.md then say ok")
 
     async def run():
@@ -362,7 +363,7 @@ def test_reply_on_model_error_raises_and_drops_the_session():
             return str(e)
 
     msg = asyncio.run(run())
-    assert msg and "billing_error" in msg
+    assert msg == "SDK assistant error"
     assert fc.disconnected == 1        # closed so the next turn reconnects fresh
 
 
@@ -627,10 +628,7 @@ def test_voice_prompt_tells_the_brain_it_may_look_things_up():
     assert "lookup or two" in p          # bounded: the user is waiting
 
 
-def test_unreconciled_turn_dumps_the_raw_usage(caplog):
-    """When the headline fields don't explain the bill, the answer is in a field
-    we aren't reading — so log the whole payload, but only for turns that don't
-    reconcile, so a healthy log stays quiet."""
+def test_unreconciled_turn_does_not_dump_raw_usage(caplog):
     import logging
     meter = CostMeter()
     with caplog.at_level(logging.INFO, logger="clawlexa.voice"):
@@ -638,7 +636,7 @@ def test_unreconciled_turn_dumps_the_raw_usage(caplog):
                       "cache_read_input_tokens": 30060,
                       "cache_creation_input_tokens": 58,
                       "service_tier": "standard"}, 0.0940)
-    assert "raw usage" in caplog.text and "service_tier" in caplog.text
+    assert "raw usage" not in caplog.text and "service_tier" not in caplog.text
 
 
 def test_reconciled_turn_stays_out_of_the_log(caplog):
@@ -663,18 +661,17 @@ class FakeResult:
             setattr(self, k, v)
 
 
-def test_describe_result_names_the_model_that_served_the_turn():
+def test_describe_result_keeps_only_numeric_operational_metrics():
     from tools.voice_agent import describe_result
     out = describe_result(FakeResult(
         model_usage={"claude-haiku-4-5": {"costUSD": 0.0104}}, num_turns=1))
-    assert "claude-haiku-4-5" in out and "num_turns" in out
+    assert "claude-haiku-4-5" not in out and "num_turns" in out
 
 
-def test_describe_result_surfaces_fields_we_did_not_anticipate():
-    """A field that only exists on some SDK versions shouldn't hide from us."""
+def test_describe_result_drops_arbitrary_fields():
     from tools.voice_agent import describe_result
     out = describe_result(FakeResult(some_new_field="surprise"))
-    assert "some_new_field" in out and "surprise" in out
+    assert "some_new_field" not in out and "surprise" not in out
 
 
 def test_describe_result_omits_the_reply_text_and_the_fields_already_logged():
@@ -683,12 +680,6 @@ def test_describe_result_omits_the_reply_text_and_the_fields_already_logged():
     assert "must not be logged" not in out       # the reply itself
     assert "total_cost_usd" not in out           # already on the cost line
     assert "input_tokens" not in out             # ditto
-
-
-def test_describe_result_survives_an_unserialisable_field():
-    from tools.voice_agent import describe_result
-    out = describe_result(FakeResult(weird=object()))
-    assert "weird" in out
 
 
 # --- MCP tools (SPEC §12 Phase 6d) ------------------------------------------
@@ -736,19 +727,26 @@ def test_options_carry_mcp_servers_and_tools_when_set():
 
 
 def test_options_omit_tool_fields_when_unset():
-    """Absent, not empty: passing allowed_tools=[] would put the CLI into
-    allowlist mode with nothing allowed, silently disabling every tool."""
     opts = ClaudeSessionBrain()._client_options()
-    for key in ("mcp_servers", "allowed_tools", "max_budget_usd"):
-        assert key not in opts
+    assert opts["mcp_servers"] == {}
+    assert "max_budget_usd" not in opts
 
 
-def test_builtin_tools_are_kept_when_an_mcp_tool_is_allowed():
-    """Naming any tool switches the CLI to an allowlist — the built-ins have to
-    be re-added or the brain quietly loses Read, WebFetch and the rest."""
+def test_default_options_do_not_inherit_permissions_or_tools():
+    opts = ClaudeSessionBrain()._client_options()
+    assert opts["permission_mode"] == "default"
+    assert opts["setting_sources"] == []
+    assert opts["tools"] == []
+    assert opts["allowed_tools"] == []
+    assert opts["strict_mcp_config"] is True
+    assert opts["hooks"]["PreToolUse"]
+
+
+def test_legacy_mode_explicitly_restores_broad_builtin_tools():
     from tools.voice_agent import BUILTIN_TOOLS
     allowed = list(BUILTIN_TOOLS) + ["mcp__home-assistant__ha_get_state"]
-    opts = ClaudeSessionBrain(mcp_servers={"x": {}}, allowed_tools=allowed)._client_options()
+    opts = ClaudeSessionBrain(mcp_servers={"x": {}}, allowed_tools=allowed,
+                               legacy_broad_tools=True)._client_options()
     for builtin in ("Read", "WebFetch", "Bash", "Grep"):
         assert builtin in opts["allowed_tools"]
 

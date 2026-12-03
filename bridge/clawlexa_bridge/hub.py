@@ -12,22 +12,29 @@ import logging
 import wave
 from typing import Awaitable, Callable
 
-from .protocol import set_state_message, show_message, start_turn_message
+from .protocol import TRANSCRIPT_BYTES, set_state_message, show_message, start_turn_message
+from .audio import synthesized_wav
 from .tts import TTS
 
 log = logging.getLogger("clawlexa.bridge")
 
 
 class Hub:
-    def __init__(self, tts: TTS, send_wav: Callable[[object, str], Awaitable[None]]) -> None:
+    def __init__(self, tts: TTS, send_wav: Callable[[object, str], Awaitable[None]],
+                 log_content: bool = False) -> None:
+        self._log_content = log_content
         self._tts = tts
         self._send_wav = send_wav        # async (ws, wav_path) -> None
         self._ws = None                  # the active device connection, if any
         self._conv = None                # the connection's Conversation, if any
-        self._utterances: asyncio.Queue[str] = asyncio.Queue()
+        self._utterances: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
+        self._play_lock = asyncio.Lock()
+        self._speakers = set()
 
     # --- device link side ----------------------------------------------------
     def attach(self, ws, conversation=None) -> None:
+        if self._ws is not None and self._ws is not ws:
+            raise RuntimeError("device slot occupied")
         self._ws = ws
         self._conv = conversation
 
@@ -35,14 +42,27 @@ class Hub:
         if self._ws is ws:
             self._ws = None
             self._conv = None
+            for task in self._speakers:
+                task.cancel()
+            while not self._utterances.empty():
+                self._utterances.get_nowait()
+
+    def owns(self, ws) -> bool:
+        return self._ws is ws
 
     @property
     def device_connected(self) -> bool:
         return self._ws is not None
 
-    async def submit_utterance(self, text: str) -> None:
+    async def submit_utterance(self, text: str, ws=None) -> bool:
         """A transcript the device captured — hand it to the waiting agent."""
-        await self._utterances.put(text)
+        if len(text.encode("utf-8")) > TRANSCRIPT_BYTES or (ws is not None and not self.owns(ws)):
+            return False
+        if self._utterances.full():
+            self._utterances.get_nowait()
+            log.warning("transcript backlog: dropped 1 oldest entry")
+        self._utterances.put_nowait(text)
+        return True
 
     # --- MCP agent side ------------------------------------------------------
     async def next_utterance(self, timeout: float | None = None) -> str:
@@ -77,19 +97,31 @@ class Hub:
         played to a crab that had already gone to sleep.
         """
         ws = self._require_ws()
-        wav = await asyncio.to_thread(self._tts.synthesize, text)
-        # Bracket the reply so the conversation window doesn't re-arm mid-speech
-        # and, once done, starts the follow-up silence timer (SPEC §7).
-        if self._conv is not None:
-            self._conv.reply_started()
-        await self._send_wav(ws, wav)
-        with wave.open(wav, "rb") as w:
-            play_s = w.getnframes() / w.getframerate()
-        await asyncio.sleep(play_s)
-        if self._conv is not None:
-            self._conv.reply_finished(
-                has_more=more or not self._utterances.empty())
-        log.info('spoke: "%s"', text)
+        conv = self._conv
+        task = asyncio.current_task()
+        self._speakers.add(task)
+        try:
+            async with self._play_lock:
+                if not self.owns(ws):
+                    raise RuntimeError("device disconnected")
+                async with synthesized_wav(self._tts, text) as wav:
+                    if not self.owns(ws):
+                        raise RuntimeError("device disconnected")
+                    if conv is not None:
+                        conv.reply_started()
+                    try:
+                        await self._send_wav(ws, wav)
+                        with wave.open(wav, "rb") as w:
+                            play_s = w.getnframes() / w.getframerate()
+                        await asyncio.sleep(play_s)
+                    finally:
+                        if self.owns(ws) and conv is not None:
+                            conv.reply_finished(has_more=more or not self._utterances.empty())
+        finally:
+            self._speakers.discard(task)
+        log.info("spoke (%d characters)", len(text))
+        if self._log_content:
+            log.info("spoken text: %r", text)
 
     async def end_conversation(self) -> None:
         """The agent signalled the conversation is over (a goodbye) — end it now so
@@ -115,7 +147,9 @@ class Hub:
     async def show(self, text: str) -> None:
         """Push a short line of text to the device's screen."""
         await self._require_ws().send(show_message(text))
-        log.info('show: "%s"', text)
+        log.info("show (%d characters)", len(text))
+        if self._log_content:
+            log.info("display text: %r", text)
 
     def _require_ws(self):
         if self._ws is None:

@@ -53,9 +53,18 @@ is what makes it sneaky.)
 .venv/bin/python -m clawlexa_bridge --mcp
 ```
 
-This serves the device (WebSocket on `:8765`) **and** exposes the MCP tools over
+This serves a local forwarder/test client on **127.0.0.1:8765** and exposes MCP tools over
 stdio. Logs go to stderr; stdout is the MCP protocol stream. (Drop `--mcp` to run
 the standalone "You said: X" echo loop for a quick smoke test without an agent.)
+
+For a direct existing-board connection on an isolated LAN, explicitly add
+`--host 0.0.0.0 --allow-insecure-lan` to this command and the config's `args`.
+That enables unauthenticated plaintext WS and legacy mDNS; loopback is never
+advertised. Behind an isolated TCP router, keep loopback and `--no-mdns`.
+Source-IP forwarding is not device authentication. WSS/token mode and protected
+firmware are pending series B; series A cannot protect the microphone from a
+rogue discovery responder. See the
+[migration checklist and findings](../bridge/README.md#series-a-security-boundary-and-migration).
 
 Normally you don't run this by hand — your agent spawns it (next step).
 
@@ -110,16 +119,27 @@ instead of the demo. It spawns the bridge as its *private* MCP server (so voice
 stays isolated from your other surfaces), owns the loop, drives the mood crab
 (`set_state`), and routes each utterance through a **brain** — by default a *warm*
 [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/) session run in a
-directory you choose, so it answers with that project's persona/context:
+directory you choose. Persona/context now requires explicitly named text files:
 
 ```bash
-pip install claude-agent-sdk      # the default brain; needs a Claude Code CLI >= 2.0 too
+.venv/bin/pip install '.[voice]'
 .venv/bin/python tools/voice_agent.py \
-  --brain-cwd /path/to/your/agent-vault \      # its CLAUDE.md / memory load from here
-  --claude-cli /path/to/claude \               # CLI the SDK drives (omit to use PATH)
+  --brain-cwd /path/to/your/agent-vault \
+  --context-file persona.md --context-file CLAUDE.md \
+  --allow-tool Read --allow-tool Write --allow-tool Edit \
+  --claude-cli /path/to/claude \
   --idle-timeout 1800 \
   --memory-prompt "The voice chat paused. Save a short note to memory/{date}_voice_session.md and append a line to memory/channel_voice.md. Reply: ok"
 ```
+
+This example uses a local forwarder. Add the explicit insecure-LAN flags above
+for direct old-board access. The brain has no tools unless named, inherits
+no user/project settings, hooks or MCP servers, and cannot delegate. Text files
+are read in order without imports. `Write` and `Edit` run only in the serialized
+memory-save phase and only below canonical `<brain-cwd>/memory/`; they are denied
+during warm-up and spoken replies. Read and MCP grants remain independent.
+`--legacy-broad-tools` deliberately restores the unsafe inherited/broad policy;
+it is not equivalent to strict mode.
 
 **Memory + speed — so the crab remembers, and follow-ups feel instant:**
 - *Within a conversation:* the brain keeps **one warm Claude session** across turns,
@@ -132,9 +152,12 @@ pip install claude-agent-sdk      # the default brain; needs a Claude Code CLI >
   session warm ~30 min after the last word; `<=0` keeps it open forever.)
 
 The brain just needs its model auth in the environment (e.g. `ANTHROPIC_API_KEY`),
-and `node` on `PATH` for the Claude Code CLI. The SDK requires CLI **>= 2.0** — if
-your agent pins an older CLI for its own use, install a separate current one and
-point `--claude-cli` at it (leaves the agent's CLI untouched).
+and the SDK's compatible Claude Code CLI. The tested SDK is **0.2.189**
+(bundled CLI version source **2.1.332**); strict mode requires fail-closed
+hook negotiation, not merely CLI >= 2.0. An unsupported required hook is an
+error, not permission to disable the guard. If another agent pins an older CLI,
+use a compatible separate CLI without changing that agent. Local SDK callback/
+option tests do not prove enforcement by an arbitrary external CLI.
 
 ### Run it on boot (macOS LaunchAgent)
 
@@ -165,12 +188,15 @@ gui/$(id -u)/<label>` to stop it.)
 From `bridge/`, with the device on:
 
 ```bash
-.venv/bin/python tools/mcp_demo.py
+.venv/bin/python tools/mcp_demo.py --host 0.0.0.0 --allow-insecure-lan
 ```
 
 Say your wake word ("okay nabu" on the default build), then a sentence. You should
-see `heard:` / `reply:` on stderr and hear the reply from the device. If that
+see character counts on stderr and hear the reply from the device. If that
 works, your own agent will too — it's the same two tool calls.
+Add `--log-content` only when transcript/reply logging is wanted. Use
+`--recordings-dir PATH` only when capture retention is wanted; captures are
+otherwise deleted after STT and synthesized WAVs after playback/failure.
 
 ## Notes
 
@@ -179,5 +205,5 @@ works, your own agent will too — it's the same two tool calls.
   [`training/README.md`](../training/README.md).
 - **One device per bridge.** For several rooms, run one bridge per device behind
   a single advertiser. See "Several devices" in [`bridge/README.md`](../bridge/README.md).
-- **Trust-the-LAN** (no auth yet) — fine for a home network, revisit before
-  anything hostile.
+- **Legacy link, no authentication or encryption yet.** Isolate it; loopback,
+  mDNS and source-IP routing do not establish device or bridge identity.

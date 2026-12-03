@@ -9,6 +9,7 @@ import functools
 import json
 
 import websockets
+import pytest
 
 from clawlexa_bridge import server
 from clawlexa_bridge.conversation import Conversation
@@ -38,28 +39,28 @@ def test_hello_gets_welcome():
         async with websockets.serve(server.handle_connection, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
-                await ws.send(json.dumps({"type": "hello", "device": "clawlexa"}))
-                reply = await asyncio.wait_for(ws.recv(), timeout=3)
-                return json.loads(reply)
-
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                return json.loads(await ws.recv())
     msg = asyncio.run(run())
     assert msg["type"] == "welcome"
     assert msg["bridge"] == "clawlexa-bridge"
 
 
-def test_bad_frame_does_not_crash_connection():
-    """A garbage control frame is dropped; the connection still serves a hello."""
+def test_bad_frame_closes_connection():
     async def run():
         async with websockets.serve(server.handle_connection, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
                 await ws.send("garbage not json")
-                await ws.send(json.dumps({"type": "hello"}))
-                reply = await asyncio.wait_for(ws.recv(), timeout=3)
-                return json.loads(reply)
+                with pytest.raises(websockets.ConnectionClosed) as exc:
+                    await ws.recv()
+                assert exc.value.code == 1008
+    asyncio.run(run())
 
-    msg = asyncio.run(run())
-    assert msg["type"] == "welcome"
+
+async def send_pcm(ws, pcm):
+    for offset in range(0, len(pcm), 1024):
+        await ws.send(pcm[offset:offset + 1024])
 
 
 def test_voiced_session_writes_utterance_wav(tmp_path, monkeypatch):
@@ -67,13 +68,16 @@ def test_voiced_session_writes_utterance_wav(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # AudioRecorder writes to ./recordings
 
     async def run():
-        handler = functools.partial(server.handle_connection, endpointer_factory=fast_ep)
+        handler = functools.partial(server.handle_connection, endpointer_factory=fast_ep,
+                                    recordings_dir="recordings")
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4))
+                await send_pcm(ws, voiced(4))
                 await ws.send(json.dumps({"type": "audio_end"}))  # flush utterance
                 await asyncio.sleep(0.2)  # let the server flush + close the WAV
 
@@ -96,9 +100,11 @@ def test_silence_writes_no_wav(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(silence(10))
+                await send_pcm(ws, silence(10))
                 await ws.send(json.dumps({"type": "audio_end"}))
                 await asyncio.sleep(0.2)
 
@@ -118,9 +124,11 @@ def test_transcribes_utterance_on_flush(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4))
+                await send_pcm(ws, voiced(4))
                 await ws.send(json.dumps({"type": "audio_end"}))
                 await asyncio.sleep(0.3)  # let to_thread STT finish
 
@@ -139,9 +147,11 @@ def test_vad_endpoints_midstream_without_audio_end(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4) + silence(5))  # speech + endpointing gap
+                await send_pcm(ws, voiced(4) + silence(5))  # speech + endpointing gap
                 await asyncio.sleep(0.3)  # no audio_end — VAD must endpoint on its own
 
     asyncio.run(run())
@@ -160,9 +170,11 @@ def test_speaks_reply_per_utterance(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4))
+                await send_pcm(ws, voiced(4))
                 await ws.send(json.dumps({"type": "audio_end"}))
                 frames = []
                 while True:  # collect the playback stream until play_end
@@ -191,9 +203,11 @@ def test_empty_transcript_is_skipped(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4))
+                await send_pcm(ws, voiced(4))
                 await ws.send(json.dumps({"type": "audio_end"}))
                 await asyncio.sleep(0.3)
 
@@ -212,6 +226,8 @@ def test_conversation_idle_sends_end_turn():
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
                 # No speech: after the window, the bridge should send end_turn.
@@ -243,9 +259,11 @@ def test_noise_transcript_is_skipped(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4))
+                await send_pcm(ws, voiced(4))
                 await ws.send(json.dumps({"type": "audio_end"}))
                 await asyncio.sleep(0.3)
 
@@ -271,9 +289,11 @@ def test_mcp_mode_routes_utterance_to_hub(tmp_path, monkeypatch):
         async with websockets.serve(handler, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send('{"type":"hello","device":"clawlexa","fw":"v1"}')
+                assert json.loads(await ws.recv())["type"] == "welcome"
                 await ws.send(json.dumps({"type": "audio_begin", "rate": 16000,
                                           "channels": 1, "bits": 16}))
-                await ws.send(voiced(4))
+                await send_pcm(ws, voiced(4))
                 await ws.send(json.dumps({"type": "audio_end"}))
                 return await hub.next_utterance(timeout=2)
 
@@ -307,8 +327,8 @@ def _advertised_ports(monkeypatch, mdns):
     return ports
 
 
-def test_serve_advertises_by_default(monkeypatch):
-    assert _advertised_ports(monkeypatch, mdns=True) == [0]
+def test_loopback_listener_does_not_advertise(monkeypatch):
+    assert _advertised_ports(monkeypatch, mdns=True) == []
 
 
 def test_serve_no_mdns_skips_advertising(monkeypatch):

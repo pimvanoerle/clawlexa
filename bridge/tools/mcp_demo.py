@@ -17,7 +17,14 @@ Everything prints to stderr — stdout belongs to the MCP stdio protocol.
 from __future__ import annotations
 
 import asyncio
+import argparse
+import os
 import sys
+
+_BRIDGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _BRIDGE_DIR not in sys.path:
+    sys.path.insert(0, _BRIDGE_DIR)
+from clawlexa_bridge.config import add_safety_arguments, validate_bind
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -43,11 +50,22 @@ def demo_reply(text: str) -> str:
     return f"The agent heard you say: {text}"
 
 
-async def main() -> None:
+async def main(log_content: bool = False, host: str = "127.0.0.1", port: int = 8765,
+               allow_insecure_lan: bool = False, mdns: bool = True,
+               recordings_dir: str | None = None) -> None:
     # Spawn the bridge as our MCP server. This same StdioServerParameters block
     # is what a real agent (iPinch) would put in its MCP server config.
-    params = StdioServerParameters(command=sys.executable,
-                                   args=["-m", "clawlexa_bridge", "--mcp"])
+    validate_bind(host, allow_insecure_lan)
+    args = ["-m", "clawlexa_bridge", "--mcp", "--host", host, "--port", str(port)]
+    if allow_insecure_lan:
+        args.append("--allow-insecure-lan")
+    if not mdns:
+        args.append("--no-mdns")
+    if recordings_dir is not None:
+        args.extend(["--recordings-dir", recordings_dir])
+    if log_content:
+        args.append("--log-content")
+    params = StdioServerParameters(command=sys.executable, args=args, cwd=_BRIDGE_DIR)
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -61,17 +79,27 @@ async def main() -> None:
                 text = _text(await session.call_tool("wait_for_utterance", {}))
                 if not text:
                     continue
-                print(f"[demo] heard: {text!r}", file=sys.stderr)
+                print(f"[demo] heard ({len(text)} characters)", file=sys.stderr)
+                if log_content:
+                    print(f"[demo] transcript: {text!r}", file=sys.stderr)
                 await session.call_tool("set_state", {"state": "thinking"})
                 reply = demo_reply(text)  # a real agent's LLM goes here
-                print(f"[demo] reply: {reply!r}", file=sys.stderr)
+                print(f"[demo] reply ({len(reply)} characters)", file=sys.stderr)
+                if log_content:
+                    print(f"[demo] reply text: {reply!r}", file=sys.stderr)
                 await session.call_tool("set_state", {"state": "speaking"})
                 await session.call_tool("speak", {"text": reply})
                 # loops back to idle
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-mdns", dest="mdns", action="store_false")
+    add_safety_arguments(parser)
+    args = parser.parse_args()
     try:
-        asyncio.run(main())
+        asyncio.run(main(**vars(args)))
     except KeyboardInterrupt:
         pass

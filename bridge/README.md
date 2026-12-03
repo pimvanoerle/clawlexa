@@ -18,12 +18,19 @@ python3 -m venv .venv
 ## Run
 
 ```bash
-.venv/bin/python -m clawlexa_bridge --host 0.0.0.0 --port 8765
+.venv/bin/python -m clawlexa_bridge --port 8765
 ```
 
-The bridge advertises itself over mDNS (`_clawlexa._tcp`, via the OS's `dns-sd`
-or `avahi-publish-service`) and the device finds it by service type, so usually
-there's nothing to configure. As a fallback, set `idf.py menuconfig` →
+This defaults to **127.0.0.1**, with no mDNS advertisement. For an existing board
+on an isolated LAN, explicitly opt into the unauthenticated plaintext listener:
+
+```bash
+.venv/bin/python -m clawlexa_bridge --host 0.0.0.0 --allow-insecure-lan
+```
+
+A wider listener advertises over mDNS (`_clawlexa._tcp`, via the OS's `dns-sd`
+or `avahi-publish-service`) unless `--no-mdns` is set. The device finds it by
+service type. As a fallback, set `idf.py menuconfig` →
 **clawlexa** → `Bridge host` / `Bridge port` to the laptop's LAN IP; the device
 uses it when discovery finds nothing.
 
@@ -44,6 +51,7 @@ presence sensor — no wake word needed to answer (SPEC §7a).
 ```bash
 .venv/bin/python tools/voice_agent.py \
     --brain-cwd /path/to/your/agent-vault --claude-cli /path/to/claude \
+    --context-file persona.md --allow-tool Read \
     --ha-url http://homeassistant.local:8123 \
     --ha-entity binary_sensor.office_presence
 ```
@@ -53,13 +61,8 @@ Long-lived access tokens) in a file — `~/.config/ha-token` by default,
 `--ha-token-file` to point elsewhere. The token is read at startup and never
 logged. Omit `--ha-url`/`--ha-entity` and the device stays wake-word only.
 
-To find your entity id:
-
-```bash
-curl -s -H "Authorization: Bearer $(cat ~/.config/ha-token)" \
-    http://homeassistant.local:8123/api/states |
-  python3 -c "import json,sys; [print(s['entity_id'], '=', s['state']) for s in json.load(sys.stdin) if 'presence' in s['entity_id']]"
-```
+Find the entity id in Home Assistant's Developer Tools → States. Use a token
+file, not URL userinfo; userinfo is rejected. Prefer HTTPS for the HA link.
 
 When the room goes from clear to occupied — and it has been clear for
 `--away-minutes` (default 30), outside `--quiet-hours` (default `22-8`), with no
@@ -79,33 +82,42 @@ Tuning:
 
 ## Giving the brain tools (Phase 6d)
 
-By default the voice brain has only Claude Code's built-in tools, so it can read
-the project it runs in but nothing else. `--mcp-config` points it at a
-Claude-style MCP config — ideally **the same file your other entry points use**,
-so they can't drift apart:
+By default the voice brain has **no tools** and inherits no user/project
+settings, hooks, plugins, agents or MCP configuration. Name each built-in or
+MCP tool explicitly. `--mcp-config` supplies candidate servers; only servers
+owning an exact granted tool are connected. Context files supply plain prompt
+text in argument order, not executable settings or imports:
 
 ```bash
 .venv/bin/python tools/voice_agent.py \
     --brain-cwd /path/to/your/agent-vault --claude-cli /path/to/claude \
     --mcp-config /path/to/your-agent/mcp-servers.json \
+    --context-file persona.md --allow-tool Read \
     --allow-tool mcp__home-assistant__ha_get_state \
     --allow-tool mcp__gdocs__gdrive_search \
     --holding-after 4 --brain-timeout 240 --max-budget-usd 0.50
 ```
 
-**Naming any tool switches the CLI into allowlist mode**, which silently disables
-every tool you didn't name. The driver re-adds `BUILTIN_TOOLS` for you, so `Read`,
-`WebFetch` and friends survive — but it means `--allow-tool` is the *whole*
-picture of what MCP can do, and anything you leave out is off.
+The SDK tool selection and fail-closed `PreToolUse` guard deny unnamed tools.
+Wildcard, scoped-expression, server-wide and delegation (`Task`/`Agent`) grants
+fail startup. Exact names do not prove that a tool is read-only: granting a shell
+or write-capable MCP tool grants that tool's powers. Trusted context, configured
+executables and the SDK/CLI are not sandboxed.
 
-Prefer naming individual read-only tools over `mcp__<server>` wildcards. Speech
-gets misheard, and a garbled sentence should not be able to turn the heating off
-or email someone. A wildcard is only safe when the whole server is read-only.
+Automatic `CLAUDE.md` loading is disabled. Name it with `--context-file` to load
+its text explicitly. For memory saving, grant `Write` (and `Edit`/`Read` only if
+the save prompt uses them). Strict `Write`/`Edit` calls are permitted only during
+the driver-controlled memory-save turn and only beneath canonical
+`<brain-cwd>/memory/`. They cannot write during warm-up or spoken replies.
+Traversal, symlink escapes and sibling-prefix paths are denied. This assumes
+no hostile concurrent filesystem changes; it is not an OS sandbox.
 
 | Flag | Default | What it does |
 |------|---------|--------------|
 | `--mcp-config` | none | Claude-style `{"mcpServers": {...}}` file. A bad path fails at startup rather than quietly producing a brain with no tools. |
-| `--allow-tool` | none | One tool (`mcp__server__tool`) or a whole server (`mcp__server`). Repeatable. |
+| `--allow-tool` | none | One exact built-in or `mcp__SERVER__TOOL` name. Repeatable. |
+| `--context-file` | none | UTF-8 text relative to brain cwd; repeatable, no import expansion. |
+| `--legacy-broad-tools` | off | Unsafe compatibility: restores inherited settings, broad built-ins and unrestricted memory writes. |
 | `--holding-after` | `4` | Speak a holding line once a turn takes this long, so a slow lookup isn't dead air. `0` disables. |
 | `--max-budget-usd` | none | Stop a turn once it has cost this much — a seatbelt for a turn that loops. |
 
@@ -126,9 +138,10 @@ deployment-specific, so keep it in your launcher rather than here.
 
 ## Several devices
 
-One bridge drives **one** device: its hub hands the link to whichever device
-connected most recently, so a second device on the same bridge silently takes
-over the first. For several rooms, run one bridge (or `voice_agent.py`) per
+One bridge drives **one** device: a validated v1 hello reserves its slot.
+A second device cannot take over the active link. This is admission control,
+not authentication: an attacker can occupy the empty slot. For several rooms,
+run one bridge (or `voice_agent.py`) per
 device, each on its own port with `--no-mdns`, and put something in front that
 sends each device to its own bridge.
 
@@ -139,6 +152,74 @@ setup that works: a small TCP forwarder on `:8765` that advertises the service
 and routes each connection to `127.0.0.1:<room port>` by the device's source IP,
 with DHCP reservations for the devices. Bind the room bridges to `127.0.0.1` so
 nothing can reach them except through the forwarder.
+
+## Series A security boundary and migration
+
+Series A changes Python only. No device has been contacted or reflashed.
+The old firmware's hello and 16 kHz mono PCM16 exchange remain supported.
+There is **no TLS, token authentication or rogue-responder microphone
+protection yet**. Remote listen still trusts the legacy peer.
+
+| Finding | Severity before hardening | Smallest good fix and current disposition |
+|---------|---------------------------|------------------------------------------|
+| Plain WS, unauthenticated mDNS endpoint and remote mic command | High on a reachable hostile LAN | Bridge-terminated pinned WSS plus per-device token; pending B. Source-IP routing is not authentication. |
+| Default all-interface bind | High where the host is reachable | Loopback default; non-loopback requires `--allow-insecure-lan`. |
+| Broad voice tools, inherited executable settings and unscoped writes | High for model/tool misuse | Exact tools, isolated context/settings, no delegation, guarded save-only memory paths. |
+| Pre-hello attachment and active-device takeover | High for reachable clients | Five-second hello deadline, one validated active slot, reject takeover. Still no identity check in A. |
+| Loose JSON/audio parsing and resource pressure | Medium; zero-rate VAD can hang | Strict bounded Python parsing, fixed audio format, four admitted connections/queued messages, eight transcripts. Firmware substring dispatch remains B. |
+| Disconnect races and retained temporary audio/content logs | Medium | Cancel stale work, discard incomplete capture/backlog, delete transient capture/TTS output, opt-in content logs. |
+| WiFi stops retrying and late first IP misses startup | Medium availability | Bounded retry scheduling and late-IP startup; pending B. |
+| Historical host/entity metadata | Low disclosure; no confirmed production secret found in inspected history | Generic current examples; leave history intact. Rotate any independently confirmed exposed secret. |
+
+The baseline already had a 1 MiB message limit, queue of 32 and 20-second VAD
+cap; it was not wholly unbounded. A lowers messages to 512 UTF-8 bytes for
+controls and 4096 for binary PCM, with four queued messages, compression off
+and no browser Origin. HTTP and hello each get five seconds. Four application
+slots include incomplete HTTP/hello handshakes and retained STT cleanup.
+These limits do not prevent TCP/network floods. A complete PCM message must
+contain whole samples; WebSocket fragments may split samples.
+Each transcript is limited to 4096 UTF-8 bytes. Overflow drops the oldest of
+eight pending transcripts and retains the newest. Disconnect clears that backlog.
+Playback accepts only complete 16 kHz mono PCM16 WAVs up to 300 seconds.
+
+Operator-only launcher migration, **before a separately authorized rollout**:
+
+1. Inspect the private launcher's bind and router topology. Keep each backend
+   on `127.0.0.1` with `--no-mdns` when an isolated raw TCP forwarder advertises
+   for it. For direct old-board access only, add an explicit LAN bind and
+   `--allow-insecure-lan`. Neither route authenticates an old board.
+2. Replace implicit persona loading with ordered `--context-file` arguments.
+   Add exact built-in/MCP tool names; replace server-wide grants. Review the
+   selected tools' actual powers. Do not grant delegation.
+3. Check memory prompts. Add explicit `Write` and any separately needed
+   `Edit`/`Read`. Direct writes beneath `memory/` under canonical brain cwd.
+   Check startup failures and denied/failed save logs rather than treating a
+   model acknowledgement as proof of persistence.
+4. Use `--legacy-broad-tools` only as an explicit temporary compatibility
+   choice; it forfeits strict tool/context/memory isolation. It does not restore
+   the old network bind by itself.
+5. Captures are deleted after STT, including failure/cancellation, only after
+   their worker stops. TTS WAVs are deleted after playback/failure. Use
+   `--recordings-dir PATH` to retain captures or `--log-content` to log
+   transcripts, replies and display text. Both are off by default; recording
+   retention needs an operator cleanup policy. Existing old recordings/logs are
+   not removed. These flags reach the private MCP bridge subprocess too.
+6. Install the voice extra with `pip install '.[voice]'` in the bridge venv.
+   A was tested with SDK 0.2.189 and its bundled CLI version source 2.1.332,
+   websockets 13.1 and MCP 1.30.0. SDK tests check generated strict CLI options,
+   real hook registration/callback dispatch and unsupported-hook rejection.
+   No paid model or external CLI tool execution was exercised; these tests do
+   not prove containment by an arbitrary external CLI. The SDK and CLI remain
+   trusted, and unsupported required hook negotiation must fail closed.
+7. Stop for series A review. After explicit B authorization, prepare separate
+   legacy/protected external ports and discovery types, each bridge's trust/
+   token and the device's configured time source. TLS must terminate at each
+   bridge; preserve raw TCP source-IP routing. Record a target plaintext removal
+   date before rollout, and retire legacy only after every board passes
+   protected checks. A cannot run the future TLS flags yet.
+
+No private launcher or router was changed. No service restart, deployment,
+credential generation, history rewrite or hardware security claim is part of A.
 
 ## Troubleshooting
 

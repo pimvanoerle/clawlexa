@@ -7,25 +7,65 @@ that into a WAV on disk. Kept separate from the socket code so it's unit-testabl
 from __future__ import annotations
 
 import os
-import time
+import asyncio
+import tempfile
 import wave
+from contextlib import asynccontextmanager
+
+
+async def _finish_worker(task):
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def complete_thread(func, *args):
+    """Do not let cancellation delete a file still used by a worker thread."""
+    task = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await _finish_worker(task)
+        finally:
+            raise
+
+
+@asynccontextmanager
+async def synthesized_wav(tts, text):
+    task = asyncio.create_task(asyncio.to_thread(tts.synthesize, text))
+    path = None
+    try:
+        try:
+            path = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                path = await _finish_worker(task)
+            finally:
+                raise
+        yield path
+    finally:
+        if path is not None:
+            os.unlink(path)
 
 
 class AudioRecorder:
-    def __init__(self, outdir: str = "recordings") -> None:
+    def __init__(self, outdir: str | None = None) -> None:
         self.outdir = outdir
         self._wav: wave.Wave_write | None = None
         self.path: str | None = None
         self._frames = 0
-        self._seq = 0
 
     def begin(self, rate: int, channels: int, bits: int) -> str:
-        """Open a fresh timestamped WAV for a new recording session."""
+        """Open a unique WAV; the caller owns retention or deletion."""
         self.end()  # finalize any session left open
-        os.makedirs(self.outdir, exist_ok=True)
-        # ms timestamp + a per-recorder counter, so back-to-back sessions differ
-        self._seq += 1
-        self.path = os.path.join(self.outdir, f"clawlexa_{int(time.time()*1000)}_{self._seq}.wav")
+        if self.outdir is not None:
+            os.makedirs(self.outdir, exist_ok=True)
+        fd, self.path = tempfile.mkstemp(dir=self.outdir, prefix="clawlexa_", suffix=".wav")
+        os.close(fd)
         self._wav = wave.open(self.path, "wb")
         self._wav.setnchannels(channels)
         self._wav.setsampwidth(bits // 8)

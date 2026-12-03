@@ -1,5 +1,6 @@
 websockets>=12,<14
 faster-whisper>=1.0
 piper-tts>=1.4
-mcp>=1.2
+mcp>=1.2,<2
 pytest>=8
+claude-agent-sdk>=0.2.189

@@ -37,6 +37,13 @@ class Endpointer:
                  threshold: float = 500.0, start_ms: int = 100,
                  end_silence_ms: int = 800, pre_roll_ms: int = 200,
                  max_utterance_ms: int = 20000) -> None:
+        timings = (frame_ms, start_ms, end_silence_ms, max_utterance_ms)
+        if (type(rate) is not int or rate != 16000
+                or any(type(v) is not int or not 1 <= v <= 20000 for v in timings)
+                or type(pre_roll_ms) is not int or not 0 <= pre_roll_ms <= 20000
+                or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold) or threshold < 0):
+            raise ValueError("invalid VAD configuration")
         self.frame_bytes = int(rate * frame_ms / 1000) * 2  # 16-bit samples
         self.threshold = threshold
         self.start_frames = max(1, start_ms // frame_ms)
