@@ -59,6 +59,7 @@ from abc import ABC, abstractmethod
 from datetime import date
 from typing import Callable, Optional, Sequence
 from clawlexa_bridge.voice_policy import LEGACY_BUILTINS, VoicePolicy
+from clawlexa_bridge.config import add_safety_arguments, validate_bind
 
 log = logging.getLogger("clawlexa.voice")
 
@@ -257,17 +258,6 @@ class CostMeter:
         if unexplained:
             bits.append("UNACCOUNTED %.1fx (logged tokens imply $%.4f)"
                         % (cost / implied, implied))
-            # Dump what the SDK actually handed us. The headline fields don't add
-            # up, so the answer is in a field we aren't reading — a second cache
-            # write, a per-iteration breakdown, a service tier. Only on turns
-            # that don't reconcile, so it can't spam a healthy log.
-            try:
-                import json as _json
-                raw = _json.dumps(usage, default=str, sort_keys=True)
-            except Exception:
-                raw = repr(usage)
-            log.info("unreconciled turn, raw usage: %s",
-                     raw[:900] + ("…" if len(raw) > 900 else ""))
         return ("  [%s]" % " ".join(bits)) if bits else ""
 
     def totals_line(self) -> str:
@@ -281,35 +271,17 @@ class CostMeter:
             tok["cache_read_input_tokens"], tok["cache_creation_input_tokens"], cost))
 
 
-# Fields on the SDK's ResultMessage worth seeing while we chase the cost gap. The
-# turn's own `usage` says one cheap cached iteration, yet the bill is ~16x that,
-# and a direct `claude -p` call reconciles to the cent — so the discrepancy is
-# somewhere on the session path. `model_usage` names the model that actually
-# served the turn, which is the next thing to rule in or out.
-RESULT_FIELDS = ("model_usage", "modelUsage", "model", "num_turns", "subtype",
-                 "duration_ms", "duration_api_ms", "is_error", "session_id",
-                 "permission_denials", "service_tier", "speed", "fast_mode_state")
+RESULT_FIELDS = ("num_turns", "duration_ms", "duration_api_ms", "is_error")
 
 
 def describe_result(msg) -> str:
-    """One line of whatever the ResultMessage will tell us, skipping the fields
-    we already log and the reply text. Deliberately broad while the cost gap is
-    unexplained — it is free (the object is already in hand) and can be trimmed
-    once the cause is known."""
+    """Only numeric operational metrics, never arbitrary SDK payload fields."""
     import json as _json
     seen = {}
     for f in RESULT_FIELDS:
         v = getattr(msg, f, None)
-        if v not in (None, [], {}, ""):
+        if type(v) in (int, float, bool):
             seen[f] = v
-    # Anything else public we haven't thought to name, so a field that only
-    # exists on some SDK versions can't hide from us.
-    for f in sorted(vars(msg)) if hasattr(msg, "__dict__") else []:
-        if (not f.startswith("_") and f not in seen
-                and f not in ("usage", "total_cost_usd", "result")):
-            v = getattr(msg, f, None)
-            if v not in (None, [], {}, ""):
-                seen.setdefault(f, v)
     try:
         out = _json.dumps(seen, default=str, sort_keys=True)
     except Exception:
@@ -460,10 +432,14 @@ class ClaudeSessionBrain(Brain):
         messages = []
         async for msg in self._client.receive_response():
             tn = type(msg).__name__
-            if tn == "AssistantMessage":
+            if tn == "UserMessage" and label == "memory":
+                if any(type(b).__name__ == "ToolResultBlock" and getattr(b, "is_error", False)
+                       for b in (getattr(msg, "content", None) or [])):
+                    raise BrainError("memory tool failed")
+            elif tn == "AssistantMessage":
                 err = getattr(msg, "error", None)
                 if err:
-                    raise BrainError(f"brain error: {err}")
+                    raise BrainError("SDK assistant error")
                 text = " ".join(
                     getattr(b, "text", "") for b in (getattr(msg, "content", None) or [])
                     if type(b).__name__ == "TextBlock").strip()
@@ -498,9 +474,9 @@ class ClaudeSessionBrain(Brain):
                 try:
                     await asyncio.wait_for(self._client.query(self._warm_prompt), self._timeout)
                     ready = await asyncio.wait_for(self._drain("warm"), self._timeout)
-                    log.info("session primed (%r)", ready[:40])
+                    log.info("session primed")
                 except Exception as e:  # connection is up; don't block on a prime miss
-                    log.warning("pre-warm priming failed (continuing): %s", e)
+                    log.warning("pre-warm priming failed (%s)", type(e).__name__)
 
     async def reply(self, transcript: str) -> str:
         async with self._lock:
@@ -616,7 +592,8 @@ class Activity:
 
 
 async def greet_on_arrival(io: VoiceIO, source, policy, activity: Activity, *,
-                           greetings=None, max_greetings: Optional[int] = None) -> None:
+                           greetings=None, max_greetings: Optional[int] = None,
+                           log_content: bool = False) -> None:
     """Watch a presence source; greet the user when they arrive.
 
     The greeting is deliberately *not* a brain turn: a canned line plays straight
@@ -643,14 +620,16 @@ async def greet_on_arrival(io: VoiceIO, source, policy, activity: Activity, *,
             log.info("presence: %s", policy.reason)
             continue
         line = policy.greeting(greetings)
-        log.info("presence: arrival -> greeting %r", line)
+        log.info("presence: arrival -> greeting")
+        if log_content:
+            log.info("greeting text: %r", line)
         try:
             await io.set_state("speaking")
             await io.speak(line)
             await io.listen()  # open a window so they can just answer
             activity.touch()
         except Exception as exc:  # device unplugged, bridge restarting, ...
-            log.warning("presence greeting failed (%s) — skipping it", exc)
+            log.warning("presence greeting failed (%s) — skipping it", type(exc).__name__)
             # We set "speaking" above, and in this path nothing else ever clears
             # it: the device only returns to idle when a conversation *ends*, and
             # if speak/listen failed no conversation ever began. Without this the
@@ -693,14 +672,15 @@ async def reply_with_holding_line(io: VoiceIO, brain: Brain, text: str, *,
             # sleeps mid-lookup.
             await io.speak(line, more=True)
         except Exception as exc:  # never let the filler kill the real reply
-            log.warning("holding line failed (%s)", exc)
+            log.warning("holding line failed (%s)", type(exc).__name__)
     return await task
 
 
 async def run_voice_loop(io: VoiceIO, brain: Brain, *, idle_timeout_s: float = 1800.0,
                          max_turns: Optional[int] = None,
                          activity: Optional[Activity] = None,
-                         holding_after_s: float = DEFAULT_HOLDING_AFTER_S) -> None:
+                         holding_after_s: float = DEFAULT_HOLDING_AFTER_S,
+                         log_content: bool = False) -> None:
     """Drive the device voice loop through `brain`. The brain is pre-warmed at
     startup so turn one isn't a cold start, and its session stays warm across turns
     *and across conversations* — a goodbye ends the device turn, not the session.
@@ -740,7 +720,9 @@ async def run_voice_loop(io: VoiceIO, brain: Brain, *, idle_timeout_s: float = 1
             spawn(brain.end_session())
             continue
         turn += 1
-        log.info("heard: %r", text)
+        log.info("heard (%d characters)", len(text))
+        if log_content:
+            log.info("transcript: %r", text)
         if activity is not None:  # a conversation is live: hold off any greeting
             activity.touch()
         await io.set_state("thinking")
@@ -749,7 +731,7 @@ async def run_voice_loop(io: VoiceIO, brain: Brain, *, idle_timeout_s: float = 1
                 io, brain, text, holding_after_s=holding_after_s,
                 holding_index=turn - 1)
         except BrainError as e:
-            log.warning("brain error: %s", e)
+            log.warning("brain error (%s)", type(e).__name__)
             await io.set_state("error")
             await io.speak(BRAIN_ERROR_REPLY)
             continue
@@ -763,7 +745,9 @@ async def run_voice_loop(io: VoiceIO, brain: Brain, *, idle_timeout_s: float = 1
         over = wants_end or is_farewell(text)
         if not reply:  # sentinel was the whole reply — still say something
             reply = EMPTY_BRAIN_REPLY
-        log.info("reply: %r%s", reply, "  [end]" if over else "")
+        log.info("reply (%d characters)%s", len(reply), " [end]" if over else "")
+        if log_content:
+            log.info("reply text: %r", reply)
         await io.set_state("speaking")
         await io.speak(reply)
         if activity is not None:  # the follow-up window is open — still busy
@@ -797,7 +781,9 @@ def build_presence(args) -> tuple:
 async def _serve(brain: Brain, host: str, port: int, idle_timeout_s: float,
                  source=None, policy=None, greetings=None,
                  holding_after_s: float = DEFAULT_HOLDING_AFTER_S,
-                 mdns: bool = True) -> None:
+                 mdns: bool = True, allow_insecure_lan: bool = False,
+                 recordings_dir: Optional[str] = None,
+                 log_content: bool = False) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -806,7 +792,13 @@ async def _serve(brain: Brain, host: str, port: int, idle_timeout_s: float,
     bridge_args = ["-m", "clawlexa_bridge", "--mcp", "--host", host, "--port", str(port)]
     if not mdns:
         bridge_args.append("--no-mdns")
-    params = StdioServerParameters(command=sys.executable, args=bridge_args)
+    if allow_insecure_lan:
+        bridge_args.append("--allow-insecure-lan")
+    if recordings_dir is not None:
+        bridge_args.extend(["--recordings-dir", recordings_dir])
+    if log_content:
+        bridge_args.append("--log-content")
+    params = StdioServerParameters(command=sys.executable, args=bridge_args, cwd=_BRIDGE_DIR)
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -818,12 +810,12 @@ async def _serve(brain: Brain, host: str, port: int, idle_timeout_s: float,
             tasks = [asyncio.create_task(
                 run_voice_loop(io, brain, idle_timeout_s=idle_timeout_s,
                                activity=activity,
-                               holding_after_s=holding_after_s))]
+                               holding_after_s=holding_after_s, log_content=log_content))]
             if source is not None:
                 log.info("watching for arrivals in the room")
                 tasks.append(asyncio.create_task(
                     greet_on_arrival(io, source, policy, activity,
-                                     greetings=greetings)))
+                                     greetings=greetings, log_content=log_content)))
             try:
                 # Either task ending (or failing) ends the session; the greeting
                 # watcher reconnects internally, so it normally runs forever.
@@ -906,7 +898,7 @@ def main() -> None:
                              "it earns a greeting (default: 30). Also the minimum gap "
                              "between two greetings.")
     parser.add_argument("--greeting", action="append", default=None, metavar="WHEN:TEXT",
-                        help="a greeting line, e.g. --greeting \"morning:Morning, Pim.\" "
+                        help="a greeting line, e.g. --greeting \"morning:Good morning.\" "
                              "WHEN is morning|afternoon|evening. Repeat for several lines "
                              "(they rotate); a time of day you don't mention keeps its "
                              "built-in line. Use this to give the crab a persona without "
@@ -914,11 +906,12 @@ def main() -> None:
     parser.add_argument("--quiet-hours", default="22-8", metavar="START-END",
                         help="local-hour window with no greetings (default: 22-8). "
                              "Use '0-0' to greet around the clock.")
-    parser.add_argument("--host", default="0.0.0.0", help="device-link bind address")
+    parser.add_argument("--host", default="127.0.0.1", help="device-link bind address (loopback)")
     parser.add_argument("--port", type=int, default=8765, help="device-link port")
     parser.add_argument("--no-mdns", dest="mdns", action="store_false",
                         help="don't advertise the device link over mDNS — for running "
                              "one bridge per device behind a router that advertises")
+    add_safety_arguments(parser)
     args = parser.parse_args()
     args.quiet_hours = parse_quiet_hours(args.quiet_hours)
     greetings = parse_greetings(args.greeting)
@@ -932,6 +925,7 @@ def main() -> None:
         log.info("MCP servers: %s", ", ".join(sorted(mcp_servers)))
     if args.legacy_broad_tools:
         log.warning("legacy broad tools: inherited settings and unrestricted memory writes")
+    validate_bind(args.host, args.allow_insecure_lan)
     brain = ClaudeSessionBrain(cwd=args.brain_cwd, cli_path=args.claude_cli,
                                timeout=args.brain_timeout, memory_prompt=args.memory_prompt,
                                warm_prompt=args.warm_prompt or None, cost_log=args.cost_log,
@@ -944,7 +938,9 @@ def main() -> None:
     try:
         asyncio.run(_serve(brain, args.host, args.port, args.idle_timeout,
                            source=source, policy=policy, greetings=greetings,
-                           holding_after_s=args.holding_after, mdns=args.mdns))
+                           holding_after_s=args.holding_after, mdns=args.mdns,
+                           allow_insecure_lan=args.allow_insecure_lan,
+                           recordings_dir=args.recordings_dir, log_content=args.log_content))
     except KeyboardInterrupt:
         pass
 

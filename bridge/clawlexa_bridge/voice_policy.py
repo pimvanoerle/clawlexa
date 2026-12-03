@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -47,7 +48,7 @@ class VoicePolicy:
                     raise ValueError("--memory-prompt requires explicit Write permission")
                 self.memory_root.mkdir(exist_ok=True)
                 self._memory_path(self.memory_root / ".validation")
-                if not self.memory_root.is_dir():
+                if not self.memory_root.is_dir() or not os.access(self.memory_root, os.W_OK | os.X_OK):
                     raise ValueError("memory directory is unavailable")
         self.context = []
         for name in context_files:

@@ -103,7 +103,7 @@ def test_speak_synthesizes_and_sends_to_device():
     asyncio.run(run())
     assert len(sent) == 1
     assert sent[0][0] == "WS"
-    assert sent[0][1].endswith(".wav") and os.path.exists(sent[0][1])
+    assert sent[0][1].endswith(".wav") and not os.path.exists(sent[0][1])
 
 
 def test_detach_only_clears_matching_ws():

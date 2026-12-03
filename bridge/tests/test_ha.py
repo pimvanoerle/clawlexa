@@ -39,6 +39,9 @@ def test_websocket_url_rejects_nonsense():
         websocket_url("homeassistant.local:8123")   # no scheme -> no host parsed
     with pytest.raises(ValueError):
         websocket_url("ftp://homeassistant.local")
+    with pytest.raises(ValueError, match="userinfo") as exc:
+        websocket_url("https://user:private-password@ha.example.com")
+    assert "private-password" not in str(exc.value)
 
 
 def test_state_is_occupied_covers_the_usual_entity_flavours():

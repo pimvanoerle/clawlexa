@@ -111,9 +111,51 @@ def test_memory_phase_is_driver_controlled_and_reset_on_failure(tmp_path, caplog
         assert "memory save failed" in caplog.text
 
 
+@pytest.mark.parametrize("log_content", [False, True])
+def test_voice_reply_content_logging_requires_opt_in(caplog, log_content):
+    import logging
+    from test_voice_agent import FakeBrain, FakeVoiceIO
+    from tools.voice_agent import run_voice_loop
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run_voice_loop(FakeVoiceIO(["private question"]),
+                                    FakeBrain(lambda text: "private answer"),
+                                    max_turns=1, log_content=log_content))
+    assert ("private question" in caplog.text) is log_content
+    assert ("private answer" in caplog.text) is log_content
+
+
+def test_memory_tool_error_is_logged_without_its_content(tmp_path, caplog):
+    from claude_agent_sdk import ToolResultBlock, UserMessage
+    client = FakeClient([
+        [AssistantMessage([TextBlock("ready")])],
+        [AssistantMessage([TextBlock("reply")])],
+        [UserMessage(content=[ToolResultBlock(tool_use_id="save", is_error=True,
+                                             content="private failure detail")])],
+    ])
+    brain = ClaudeSessionBrain(cwd=str(tmp_path), allowed_tools=["Write"],
+                               memory_prompt="save", client_factory=lambda: client)
+    async def run():
+        await brain.warm()
+        await brain.reply("hello")
+        await brain.end_session()
+    asyncio.run(run())
+    assert "memory save failed" in caplog.text
+    assert "private failure detail" not in caplog.text
+    assert not brain._policy.saving and client.disconnected == 1
+
+
 def test_installed_sdk_registers_and_dispatches_fail_closed_hook():
+    from claude_agent_sdk import ClaudeAgentOptions
     from claude_agent_sdk._internal.query import Query
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
     from unittest.mock import AsyncMock
+    options = ClaudeAgentOptions(**ClaudeSessionBrain()._client_options())
+    transport = SubprocessCLITransport("", options)
+    transport._cli_path = "/explicit/claude"
+    argv = transport._build_command()
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--setting-sources=" in argv
+    assert "--strict-mcp-config" in argv
     class Transport:
         async def write(self, line):
             self.response = json.loads(line)

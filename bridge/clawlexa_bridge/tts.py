@@ -25,7 +25,7 @@ DEFAULT_VOICE = "en_US-lessac-low"  # 16 kHz native — matches the device's I2S
 class TTS(ABC):
     @abstractmethod
     def synthesize(self, text: str) -> str:
-        """Render `text` to a 16 kHz mono 16-bit WAV file and return its path."""
+        """Render a WAV owned by the caller; remove partial output on failure."""
 
 
 class PiperTTS(TTS):
@@ -44,8 +44,12 @@ class PiperTTS(TTS):
     def synthesize(self, text: str) -> str:
         fd, path = tempfile.mkstemp(suffix=".wav", prefix="tts_")
         os.close(fd)
-        with wave.open(path, "wb") as wf:
-            self._voice.synthesize_wav(text, wf)
+        try:
+            with wave.open(path, "wb") as wf:
+                self._voice.synthesize_wav(text, wf)
+        except BaseException:
+            os.unlink(path)
+            raise
         return path
 
 

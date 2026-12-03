@@ -18,6 +18,7 @@ import logging
 from mcp.server.fastmcp import FastMCP
 
 from .hub import Hub
+from .config import validate_bind
 from .server import send_wav, serve
 from .stt import STT, WhisperSTT
 from .tts import TTS, PiperTTS
@@ -84,20 +85,26 @@ def build_mcp(hub: Hub) -> FastMCP:
 
 
 async def run_mcp(host: str, port: int, stt: STT | None = None,
-                  tts: TTS | None = None, mdns: bool = True) -> None:
+                  tts: TTS | None = None, mdns: bool = True,
+                  allow_insecure_lan: bool = False,
+                  recordings_dir: str | None = None,
+                  log_content: bool = False) -> None:
     """Run the device WebSocket server and the MCP (stdio) server together,
     sharing one Hub. Models load before the stdio protocol starts so their
     output can't corrupt it."""
+    validate_bind(host, allow_insecure_lan)
     if stt is None:
         log.info("loading STT model (faster-whisper)...")
         stt = WhisperSTT()
     if tts is None:
         log.info("loading TTS voice (piper)...")
         tts = PiperTTS()
-    hub = Hub(tts, send_wav)
+    hub = Hub(tts, send_wav, log_content=log_content)
     mcp = build_mcp(hub)
     log.info("clawlexa MCP server ready (stdio); device link on ws://%s:%d", host, port)
     await asyncio.gather(
-        serve(host, port, stt=stt, tts=tts, hub=hub, mdns=mdns),
+        serve(host, port, stt=stt, tts=tts, hub=hub, mdns=mdns,
+              allow_insecure_lan=allow_insecure_lan,
+              recordings_dir=recordings_dir, log_content=log_content),
         mcp.run_stdio_async(),
     )

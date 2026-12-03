@@ -74,11 +74,13 @@ def websocket_url(base_url: str) -> str:
     URL. An already-complete ws:// URL is passed through unchanged.
     """
     parts = urlsplit(base_url.strip())
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("Home Assistant URL must not contain userinfo")
     if not parts.netloc:
-        raise ValueError(f"Home Assistant URL needs a host: {base_url!r}")
+        raise ValueError("Home Assistant URL needs a host")
     scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(parts.scheme)
     if scheme is None:
-        raise ValueError(f"unsupported scheme in {base_url!r} (want http/https)")
+        raise ValueError("unsupported Home Assistant URL scheme (want http/https)")
     path = parts.path.rstrip("/")
     if not path.endswith("/api/websocket"):
         path += "/api/websocket"
@@ -193,7 +195,7 @@ class HomeAssistantPresence(PresenceSource):
                 raise
             except Exception as exc:  # a home server, a laptop lid, a flaky VLAN
                 log.warning("Home Assistant link to %s failed (%s); retrying in %.0fs",
-                            self._where, exc, self._reconnect_s)
+                            self._where, type(exc).__name__, self._reconnect_s)
             else:
                 log.info("Home Assistant closed the connection; reconnecting")
             await asyncio.sleep(self._reconnect_s)
@@ -226,7 +228,7 @@ class HomeAssistantPresence(PresenceSource):
                         yield initial
                     continue
                 if msg.get("type") == "result" and not msg.get("success", True):
-                    raise RuntimeError(f"Home Assistant rejected a call: {msg.get('error')}")
+                    raise RuntimeError("Home Assistant rejected a call")
                 reading = reading_from_event(msg, self._entity_id, self._occupied_states)
                 if reading is not None:
                     yield reading
@@ -236,9 +238,8 @@ class HomeAssistantPresence(PresenceSource):
         session; the caller's reconnect loop decides what to do about it."""
         hello = json.loads(await ws.recv())
         if hello.get("type") != "auth_required":
-            raise RuntimeError(f"unexpected greeting from Home Assistant: {hello.get('type')!r}")
+            raise RuntimeError("unexpected greeting from Home Assistant")
         await ws.send(json.dumps({"type": "auth", "access_token": self._token}))
         reply = json.loads(await ws.recv())
         if reply.get("type") != "auth_ok":
-            raise RuntimeError("Home Assistant rejected the access token "
-                               f"({reply.get('message') or reply.get('type')})")
+            raise RuntimeError("Home Assistant rejected the access token")
