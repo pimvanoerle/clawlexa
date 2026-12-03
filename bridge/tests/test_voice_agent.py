@@ -321,10 +321,11 @@ def test_warm_does_not_reprime_an_open_session():
     assert fc.queries == ["PRIME"]  # primed exactly once
 
 
-def test_end_session_saves_memory_then_closes():
+def test_end_session_saves_memory_then_closes(tmp_path):
     fc = FakeClient([[AssistantMessage([TextBlock("ok")])],   # the reply turn
                      [AssistantMessage([TextBlock("ok")])]])   # the memory-save turn
     brain = ClaudeSessionBrain(client_factory=lambda: fc,
+                               cwd=str(tmp_path), allowed_tools=["Write"],
                                memory_prompt="save to memory/{date}_voice.md then say ok")
 
     async def run():
@@ -736,19 +737,26 @@ def test_options_carry_mcp_servers_and_tools_when_set():
 
 
 def test_options_omit_tool_fields_when_unset():
-    """Absent, not empty: passing allowed_tools=[] would put the CLI into
-    allowlist mode with nothing allowed, silently disabling every tool."""
     opts = ClaudeSessionBrain()._client_options()
-    for key in ("mcp_servers", "allowed_tools", "max_budget_usd"):
-        assert key not in opts
+    assert opts["mcp_servers"] == {}
+    assert "max_budget_usd" not in opts
 
 
-def test_builtin_tools_are_kept_when_an_mcp_tool_is_allowed():
-    """Naming any tool switches the CLI to an allowlist — the built-ins have to
-    be re-added or the brain quietly loses Read, WebFetch and the rest."""
+def test_default_options_do_not_inherit_permissions_or_tools():
+    opts = ClaudeSessionBrain()._client_options()
+    assert opts["permission_mode"] == "default"
+    assert opts["setting_sources"] == []
+    assert opts["tools"] == []
+    assert opts["allowed_tools"] == []
+    assert opts["strict_mcp_config"] is True
+    assert opts["hooks"]["PreToolUse"]
+
+
+def test_legacy_mode_explicitly_restores_broad_builtin_tools():
     from tools.voice_agent import BUILTIN_TOOLS
     allowed = list(BUILTIN_TOOLS) + ["mcp__home-assistant__ha_get_state"]
-    opts = ClaudeSessionBrain(mcp_servers={"x": {}}, allowed_tools=allowed)._client_options()
+    opts = ClaudeSessionBrain(mcp_servers={"x": {}}, allowed_tools=allowed,
+                               legacy_broad_tools=True)._client_options()
     for builtin in ("Read", "WebFetch", "Bash", "Grep"):
         assert builtin in opts["allowed_tools"]
 

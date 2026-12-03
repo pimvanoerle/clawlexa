@@ -33,6 +33,7 @@ the bridge's WS port):
 
     .venv/bin/python tools/voice_agent.py --brain-cwd ~/claude \
         --claude-cli ./node_modules/.bin/claude \
+        --context-file persona.txt --allow-tool Write \
         --memory-prompt "Save a short note of this voice chat to memory/{date}_voice.md. Reply: ok"
 
 Everything prints to stderr — stdout belongs to the MCP stdio protocol.
@@ -57,6 +58,7 @@ if _BRIDGE_DIR not in sys.path:
 from abc import ABC, abstractmethod
 from datetime import date
 from typing import Callable, Optional, Sequence
+from clawlexa_bridge.voice_policy import LEGACY_BUILTINS, VoicePolicy
 
 log = logging.getLogger("clawlexa.voice")
 
@@ -89,17 +91,7 @@ VOICE_SYSTEM_PROMPT = (
 # Where a Home Assistant long-lived token lives by default (never logged).
 DEFAULT_TOKEN_PATH = "~/.config/ha-token"
 
-# Claude Code's own tools. Naming ANY allowed tool switches the CLI to an
-# allowlist, which silently disables everything unnamed — so these have to be
-# repeated alongside the MCP entries or the brain quietly loses Read, WebFetch
-# and the rest. (The same trap is called out in iPinch's Slack handler.)
-BUILTIN_TOOLS = (
-    "WebFetch", "WebSearch",
-    "Read", "Write", "Edit", "MultiEdit",
-    "Bash", "Glob", "Grep",
-    "Task", "TodoRead", "TodoWrite",
-    "NotebookRead", "NotebookEdit",
-)
+BUILTIN_TOOLS = LEGACY_BUILTINS
 
 
 def load_mcp_servers(path: "Optional[str]") -> "Optional[dict]":
@@ -376,8 +368,8 @@ class ClaudeSessionBrain(Brain):
     across turns *and across conversations* — a goodbye ends the device turn but
     not this session, so it stays warm and remembers. It's closed only by
     ``end_session`` on the long idle reset, which first saves a memory note.
-    Running it with ``cwd`` set to your agent's vault gives it that agent's
-    CLAUDE.md / persona / memory. A lock serialises the client so a background
+    Persona text is loaded only from explicitly named context files. A lock
+    serialises the client so a background
     idle-save can't collide with a concurrent reply.
 
     `client_factory` is injectable for tests; by default it builds a real
@@ -390,15 +382,18 @@ class ClaudeSessionBrain(Brain):
                  cost_log: Optional[str] = None,
                  model: Optional[str] = None,
                  effort: Optional[str] = None,
-                 permission_mode: str = "acceptEdits",
-                 setting_sources: Sequence[str] = ("project", "user"),
                  mcp_servers: Optional[dict] = None,
                  allowed_tools: Optional[Sequence[str]] = None,
+                 context_files: Sequence[str] = (),
+                 legacy_broad_tools: bool = False,
                  max_budget_usd: Optional[float] = None,
                  client_factory: Optional[Callable[[], object]] = None) -> None:
         self._cwd = cwd
         self._cli_path = cli_path
-        self._system_prompt = system_prompt
+        self._policy = VoicePolicy(cwd, allowed_tools, mcp_servers, context_files,
+                                   memory_prompt, legacy_broad_tools)
+        self._cwd = str(self._policy.cwd)
+        self._system_prompt = "\n\n".join([system_prompt] + self._policy.context)
         self._timeout = timeout
         self._memory_prompt = memory_prompt
         self._warm_prompt = warm_prompt
@@ -406,10 +401,6 @@ class ClaudeSessionBrain(Brain):
         self._model = model      # None -> the CLI's default model
         self._effort = effort    # None -> default; must stay unset on Haiku (errors)
         self._cost = CostMeter()  # process-lifetime token/cost tally
-        self._permission_mode = permission_mode
-        self._setting_sources = tuple(setting_sources)
-        self._mcp_servers = mcp_servers or None
-        self._allowed_tools = tuple(allowed_tools) if allowed_tools else None
         self._max_budget_usd = max_budget_usd
         self._client_factory = client_factory or self._default_factory
         self._client = None
@@ -417,7 +408,7 @@ class ClaudeSessionBrain(Brain):
         self._lock = asyncio.Lock()  # serialise client use (reply vs bg idle-save)
 
     def _client_options(self) -> dict:
-        """The ClaudeAgentOptions kwargs. Pure (no SDK import) so it's host-testable.
+        """The ClaudeAgentOptions kwargs, including the SDK's fail-closed hook.
         `model`/`effort` are only included when set — Haiku errors on `effort`, so
         it's left out by default."""
         kwargs = dict(
@@ -425,17 +416,12 @@ class ClaudeSessionBrain(Brain):
             cli_path=self._cli_path,
             system_prompt={"type": "preset", "preset": "claude_code",
                            "append": self._system_prompt},
-            setting_sources=list(self._setting_sources),
-            permission_mode=self._permission_mode,
         )
+        kwargs.update(self._policy.options())
         if self._model:
             kwargs["model"] = self._model     # e.g. claude-haiku-4-5 for a cheap voice brain
         if self._effort:
             kwargs["effort"] = self._effort   # only on models that support it (not Haiku)
-        if self._mcp_servers:
-            kwargs["mcp_servers"] = self._mcp_servers
-        if self._allowed_tools:
-            kwargs["allowed_tools"] = list(self._allowed_tools)
         if self._max_budget_usd:
             # A seatbelt, not a plan: a tool turn that loops should cost a
             # bounded amount rather than whatever it takes to notice.
@@ -484,6 +470,8 @@ class ClaudeSessionBrain(Brain):
                 if text:
                     messages.append(text)
             elif tn == "ResultMessage":
+                if getattr(msg, "is_error", False):
+                    raise BrainError("SDK reported a failed turn")
                 usage = getattr(msg, "usage", None)
                 cost = getattr(msg, "total_cost_usd", None)
                 log.info("cost[%s]: %s | %s", label,
@@ -533,14 +521,19 @@ class ClaudeSessionBrain(Brain):
         async with self._lock:
             try:
                 if self._client is not None and self._memory_prompt and self._turns > 0:
+                    self._policy.save_denied = False
+                    self._policy.saving = True
                     prompt = self._memory_prompt.replace(
                         "{date}", date.today().strftime("%Y_%m_%d"))
                     log.info("saving voice session memory (%d turns)...", self._turns)
                     await asyncio.wait_for(self._client.query(prompt), self._timeout)
                     await asyncio.wait_for(self._drain("memory"), self._timeout)
+                    if self._policy.save_denied:
+                        raise BrainError("memory tool call denied")
             except Exception as e:
-                log.warning("memory save failed: %s", e)
+                log.warning("memory save failed (%s)", type(e).__name__)
             finally:
+                self._policy.saving = False
                 await self._safe_close()
                 self._turns = 0
 
@@ -847,8 +840,11 @@ async def _serve(brain: Brain, host: str, port: int, idle_timeout_s: float,
 def main() -> None:
     parser = argparse.ArgumentParser(prog="voice_agent")
     parser.add_argument("--brain-cwd", default=None,
-                        help="working dir for the brain — point at your agent's "
-                             "vault/project dir so it inherits that context/persona")
+                        help="base directory for explicit context files and memory/")
+    parser.add_argument("--context-file", action="append", default=[],
+                        help="UTF-8 persona/context text, relative to brain cwd; repeatable")
+    parser.add_argument("--legacy-broad-tools", action="store_true",
+                        help="restore broad tools and inherited settings (unsafe compatibility mode)")
     parser.add_argument("--claude-cli", default=None,
                         help="path to the Claude Code CLI the Agent SDK should drive "
                              "(default: whatever 'claude' resolves to on PATH)")
@@ -882,14 +878,10 @@ def main() -> None:
                         help="Claude-style MCP config ({\"mcpServers\": {...}}) to give "
                              "the brain. Point it at the same file your other entry "
                              "points use so they can't drift apart. Without it the "
-                             "brain has only Claude Code's built-in tools.")
+                             "brain has only explicitly granted built-in tools.")
     parser.add_argument("--allow-tool", action="append", default=None, metavar="NAME",
-                        help="permit one tool, e.g. mcp__home-assistant__ha_get_state, "
-                             "or mcp__<server> for a whole server. Repeatable. Naming "
-                             "any tool switches the CLI to an allowlist; the built-ins "
-                             "are re-added automatically so they aren't lost. Prefer "
-                             "naming read-only tools: a misheard sentence should not be "
-                             "able to act on the world.")
+                        help="grant one exact built-in or mcp__SERVER__TOOL name; "
+                             "default: no tools. Repeatable; no server-wide grants.")
     parser.add_argument("--holding-after", type=float, default=DEFAULT_HOLDING_AFTER_S,
                         metavar="SECONDS",
                         help=f"say a holding line ('let me have a look') once a turn has "
@@ -931,24 +923,22 @@ def main() -> None:
     args.quiet_hours = parse_quiet_hours(args.quiet_hours)
     greetings = parse_greetings(args.greeting)
     mcp_servers = load_mcp_servers(args.mcp_config)
-    # Only switch the CLI into allowlist mode when there is something to allow;
-    # otherwise leave its defaults alone.
-    allowed_tools = None
-    if mcp_servers or args.allow_tool:
-        allowed_tools = list(BUILTIN_TOOLS) + list(args.allow_tool or [])
+    allowed_tools = args.allow_tool or []
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         stream=sys.stderr)
     if mcp_servers:
         log.info("MCP servers: %s", ", ".join(sorted(mcp_servers)))
-        log.info("tools allowed beyond the built-ins: %s",
-                 ", ".join(args.allow_tool or []) or "(none — read-only session)")
+    if args.legacy_broad_tools:
+        log.warning("legacy broad tools: inherited settings and unrestricted memory writes")
     brain = ClaudeSessionBrain(cwd=args.brain_cwd, cli_path=args.claude_cli,
                                timeout=args.brain_timeout, memory_prompt=args.memory_prompt,
                                warm_prompt=args.warm_prompt or None, cost_log=args.cost_log,
                                model=args.brain_model, effort=args.effort,
                                mcp_servers=mcp_servers, allowed_tools=allowed_tools,
+                               context_files=args.context_file,
+                               legacy_broad_tools=args.legacy_broad_tools,
                                max_budget_usd=args.max_budget_usd)
     source, policy = build_presence(args)
     try:
