@@ -77,17 +77,17 @@ behind clean interfaces.
   This replaces the trust-the-LAN policy. Discovery supplies an address, not
   identity. Existing firmware remains supported through an explicit insecure
   legacy configuration; protection requires new firmware. Implementation is
-  pending the specification approval in §4a.
+  pending series B authorization and implementation (§4a).
 
 **Open:**
 - When to graduate credential provisioning from Kconfig to NVS/BT.
 
 ## 4a. Link and voice-path hardening
 
-**Status: proposed technical specification; approval required before code.**
-The protected transport, loopback default, exact tool permissions, preserved
-remote listening, resource bounds, audio cleanup and reconnect fixes are selected.
-The revised concrete interfaces, limits and validation below require approval.
+**Status: approved specification; series A implemented for review.**
+The user approved revision `aec4d69` and authorized series A, including pushing
+its branch and opening a PR. Series A implements the bridge-only rules below.
+Series B remains unimplemented and requires separate explicit authorization.
 
 ### Delivery and approval checkpoints
 
@@ -109,7 +109,7 @@ The revised concrete interfaces, limits and validation below require approval.
   Stop for the user's review between the series. Neither checkpoint authorizes
   deployment, private-script edits, production-credential generation or
   reflashing.
-- This revised spec needs approval before A starts. A's later delivery must
+- A's delivery must
   state which B protections are still absent, including microphone protection
   against a rogue mDNS responder and the firmware substring-parser fix.
 
@@ -331,9 +331,9 @@ The revised concrete interfaces, limits and validation below require approval.
   Router TLS termination exposes plaintext inside the forwarding path; raw
   passthrough keeps endpoint verification at each bridge. A single combined
   implementation removes the selected bridge-first review checkpoint.
-- Deliver separate local commits and ordered inline Git-format patches on one
-  branch. Do not push or open a PR. The local spec revision requires approval;
-  its existence does not authorize implementation.
+- Deliver separate commits and ordered inline Git-format patches on one branch.
+  The later series A approval permits pushing and opening a PR for review.
+  This does not authorize series B, merging, deployment or reflashing.
 
 ### Implementation map and validation
 
@@ -722,8 +722,8 @@ Nothing in here yet — created as each phase starts.
 
 - [ ] **Link and voice-path hardening** (§4a): protected WSS/token mode,
       explicit legacy migration, exact tool permissions, protocol/resource
-      bounds, transient audio and reconnect recovery. Revised spec awaits
-      approval. Deliver A bridge-only fixes, then user review before B WSS and
+      bounds, transient audio and reconnect recovery. A bridge-only fixes are
+      implemented for review. Stop for user review and authorization before B WSS and
       firmware; neither delivery authorizes deployment or reflashing.
 - [x] **Phase 0** — repo + spec
 - [x] **Phase 1** — Hardware bring-up: display "hello" (LVGL/ST77916) + touch

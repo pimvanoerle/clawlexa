@@ -32,8 +32,13 @@ agent's MCP tools. See [SPEC.md §12](./SPEC.md) for what's done and what's next
 
 ### Wake word — heads up if you're cloning this 🦀
 
-The device only streams audio **after** an on-device wake word fires (so it
-isn't listening to the room continuously). It ships with a working default word,
+The device streams audio after an on-device wake word, a tap, or a bridge-opened
+listening window. The current legacy link does not authenticate the bridge;
+a rogue discovered responder can therefore request microphone streaming.
+Series A adds bridge-side safeguards, not WSS or device authentication.
+The bridge now defaults to loopback; see the
+[explicit legacy migration](./bridge/README.md#series-a-security-boundary-and-migration)
+before connecting an existing board. It ships with a working default word,
 **"okay nabu"**, so it works out of the box — **no signup, no account, nothing to
 download.** To use a **custom** word (e.g. `clawlexa`, or `okay iPinch` for an
 iPinch build), you train a small [microWakeWord](https://github.com/OHF-Voice/micro-wake-word)

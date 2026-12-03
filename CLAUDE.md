@@ -100,9 +100,13 @@ venv first per `firmware/tests/README.md`.
 ```bash
 cd bridge
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # one-time
-.venv/bin/python -m clawlexa_bridge --host 0.0.0.0 --port 8765       # run server
+.venv/bin/python -m clawlexa_bridge --port 8765                    # loopback server
 .venv/bin/python -m pytest                                          # bridge tests
 ```
+
+Existing boards need an explicitly insecure LAN listener
+(`--host 0.0.0.0 --allow-insecure-lan`) or an isolated forwarder to loopback.
+See `bridge/README.md` for the series A migration and remaining transport risks.
 
 ## Testing rules (Phase 1+)
 
