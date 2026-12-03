@@ -72,11 +72,212 @@ behind clean interfaces.
   the device falls back to the Kconfig `BRIDGE_HOST:BRIDGE_PORT`. WiFi creds stay
   in Kconfig for v1 (movable to NVS). Re-discovery happens on reboot (pairs with
   the error-crab tap-to-restart, §7). BT/SoftAP provisioning comes later.
-- **Auth: trust the LAN** for v1. A shared secret in NVS comes later.
+- **Protected link: WSS with pinned bridge trust and a device token.**
+  This replaces the trust-the-LAN policy. Discovery supplies an address, not
+  identity. Existing firmware remains supported through an explicit insecure
+  legacy configuration; protection requires new firmware. Implementation is
+  pending the specification approval in §4a.
 
 **Open:**
-- When to graduate provisioning from Kconfig → NVS → mDNS/BT, and add the
-  shared-secret handshake (all deferred past the v1 link bring-up).
+- When to graduate credential provisioning from Kconfig to NVS/BT.
+
+## 4a. Link and voice-path hardening
+
+**Status: proposed technical specification; approval required before code.**
+The protected transport, loopback default, exact tool permissions, preserved
+remote listening, resource bounds, audio cleanup and reconnect fixes are selected.
+The concrete interfaces and limits below are proposed for approval together.
+
+### Behavior and migration
+
+- Keep protocol v1: JSON control messages and binary 16 kHz mono 16-bit PCM.
+  Do not change the generic MCP tool names or introduce deployment-specific tools.
+- Both bridge entry points default to `127.0.0.1:8765`. Unprotected loopback
+  mode serves local development or a separately administered legacy forwarder.
+  It does not authenticate a device behind that forwarder.
+- A non-loopback bind requires protected mode or `--allow-insecure-lan`.
+  Treat hostnames as non-loopback for this check. Log an insecure-mode warning
+  even on loopback; never advertise a loopback-only listener over mDNS.
+- Protected mode requires `--tls-cert PATH`, `--tls-key PATH` and the
+  `CLAWLEXA_DEVICE_TOKEN` environment variable together. Partial configuration,
+  unreadable files and combination with `--allow-insecure-lan` fail at startup.
+  Use Python's server TLS context with TLS 1.2 minimum.
+- Use one independently generated 32-byte token per bridge/device pair,
+  represented as 64 lowercase hexadecimal characters. Compare tokens in
+  constant time. Do not accept tokens on the command line, in URLs or over
+  plaintext `ws://`. Do not generate production secrets during this work.
+- New firmware offers `CLAWLEXA_BRIDGE_TLS` (default off),
+  `CLAWLEXA_BRIDGE_CA_FILE`, `CLAWLEXA_BRIDGE_SERVER_NAME`,
+  `CLAWLEXA_DEVICE_TOKEN` and `CLAWLEXA_SNTP_SERVER`. TLS requires all four
+  associated values. Embed the locally supplied trust-anchor PEM; never embed
+  the bridge's private key. Keep local provisioning files gitignored.
+- With TLS enabled, dial WSS and verify the configured trust anchor, certificate
+  dates and configured server name. The name is independent of the discovered
+  address, so mDNS may return an IP without changing the expected identity.
+  Do not use system-wide CA trust, trust-on-first-use or skip-name verification.
+- Configure a time source explicitly, normally a LAN SNTP server. Wait at most
+  15 s per clock-readiness attempt, then retry with the network recovery loop;
+  do not disable date checks when time is unavailable. There is no public NTP
+  server default and no automatic plaintext fallback.
+- Firmware TLS off retains the current plain-WS hello for existing deployments
+  and emits an insecure-mode warning. A token or trust settings supplied in this
+  mode are a configuration error. The default generic build needs no secret.
+- Document two distinct operator paths: keep old boards on an isolated legacy
+  listener/forwarder, or provision trust, time source and token, reflash when
+  authorized, and enable WSS on that board's bridge. Use separate listeners for
+  a staged migration. Never accept unauthenticated clients on a protected port.
+  Wider-bind flags and firmware protection cannot be transparent changes.
+
+### Handshake, protocol and admission
+
+- The first complete application message must be `hello`, within 5 s of WS
+  establishment. Protected hello adds `v: 1` and `token` to the existing
+  `type`, `device` and optional `fw` fields. Legacy hello may omit `v` and must
+  omit token; omitted version means v1. Reject repeated hello or unsupported
+  versions.
+- After validating hello and, in protected mode, the token, reserve the active
+  device slot and send the existing v1 welcome. Only then expose the device
+  through the hub. Reject a second active device; it must not replace the first.
+- Firmware distinguishes transport-connected from application-ready. It sends
+  hello after TLS verification, then waits at most 5 s for a valid v1 welcome.
+  Local wakes, remote wakes, display commands and playback cannot act before
+  readiness. Legacy new firmware also waits for welcome.
+- Bound both implementations' complete control messages to 512 UTF-8 bytes and
+  binary messages to 4096 bytes. Configure the bridge's receive queue to four
+  messages, disable compression, and reject any HTTP Origin header. The device
+  protocol has no browser client. Reject oversized outgoing controls before
+  sending; report the size limit to the local caller without echoing its text.
+- Admit at most four application connections per bridge, including HTTP/hello
+  handshakes. The TLS and HTTP handshake timeouts are each 5 s. Only one
+  connection can own the active device slot. These are post-TLS application
+  admission bounds, not protection against TLS-handshake or network floods.
+- Parse complete JSON objects, not substrings. Reject duplicate keys, non-string
+  types, invalid known fields and wrong-direction or unknown message types.
+  Ignore unknown fields on a recognized message to permit additive v1 metadata.
+  Reject trailing non-whitespace data. Do not execute truncated text.
+- `audio_begin` requires integer rate/channels/bits equal to 16000/1/16;
+  booleans are not integers here. Reject a nested begin. Binary data outside an
+  open audio stream is discarded after hello, including frames already in flight
+  after `end_turn`. `audio_end` is idempotent when the stream is already closed.
+- Complete binary messages contain whole PCM16 samples. Transport fragments may
+  split samples; reassemble/carry them without changing sample order. Reject
+  incomplete samples at a complete-message boundary. Preserve the VAD's 20 s
+  utterance cap and validate its constructor inputs independently.
+- Firmware reassembles bounded text fragments before parsing. Dispatch only the
+  exact decoded `type`; text in `show` can never trigger `start_turn` or playback.
+  Validate display states, 16 kHz mono 16-bit playback and playback durations
+  from 0 to 300000 ms. Clip displayed text to the existing display buffer without
+  using clipped text as a control frame.
+- Close invalid protocol/auth sessions with constant reasons and code 1008;
+  use 1009 for oversized messages and 1013 for admission exhaustion.
+  Do not reflect input, tokens, paths or exception details in peer-facing errors.
+- On disconnect/error/close, clear readiness, stream, pending remote wake, mute,
+  fragment and PCM-carry state, and discard queued speaker audio. Drop incomplete
+  captured speech instead of submitting it during teardown. Clear the
+  disconnected device's queued text.
+  A late STT/TTS completion must not publish to or change a successor connection.
+
+### Voice tools and retained data
+
+- `--allow-tool NAME` grants one exact tool name. Default to no tools; built-ins
+  require explicit names. Reject wildcard, server-prefix and scoped permission
+  expressions in strict mode. Exact naming does not prove a tool is read-only.
+- Use the SDK's built-in tool selection to expose only named built-ins, default
+  permission mode, and a `PreToolUse` deny guard for every unnamed tool, including
+  MCP tools. `allowed_tools` alone is not a security allowlist. The guard also
+  applies to warm-up, memory turns and delegated calls.
+- Retain trusted project context loading, but do not inherit user-wide settings
+  in strict mode. Trusted host configuration, MCP executables and the SDK itself
+  remain outside this tool-permission boundary; this is not an OS sandbox.
+- `--legacy-broad-tools` explicitly restores the current built-in grants,
+  `acceptEdits`, project/user settings and existing MCP permission expressions.
+  Warn at startup. Document the private-launcher migration without editing it.
+  In strict mode, persona/memory lookups and writes need their explicit tools.
+- Keep at most eight pending transcripts, each at most 4096 UTF-8 bytes. Discard
+  an oversized transcript before marking a reply owed. On queue overflow drop
+  the oldest, retain the newest, and log only the count. Preserve ordered
+  coalescing of the retained backlog.
+- Default to transient utterance WAVs. `--recordings-dir PATH` explicitly retains
+  captures. Delete default capture files after STT on success, failure and
+  cancellation; do not remove them while a worker thread still uses them.
+- A synthesized WAV's caller owns deletion after playback or failure. The TTS
+  implementation removes incomplete output if synthesis fails. `send_wav`
+  never deletes an arbitrary caller-supplied input path.
+- `--log-content` opts into transcripts, replies and display text in logs.
+  Default logs contain state, sizes and allowlisted cost metrics, not raw
+  control frames or arbitrary SDK result fields. Never log tokens or keys,
+  including when content logging is enabled. Reject HA URLs with userinfo
+  instead of logging credentials through their authority or exception text.
+- Pass these options consistently through the voice driver, its private MCP
+  subprocess, `run_mcp` and `serve`. Environment-based device authentication
+  must reach the subprocess without being copied into argv or logs.
+
+### Recovery, alternatives and boundaries
+
+- WiFi recovery uses one scheduled retry, not a blocking event callback or a
+  new task per disconnect. Back off at 1, 2, 4, 8, 16, then 30 s; keep retrying
+  at 30 s and reset on a new IP. The bounded delay replaces permanent failure
+  after six attempts. Keep peripherals alive during the initial 20 s wait.
+- A first successful IP after that wait must still start the bridge link.
+  Initialize the link/mic task once, recover later disconnections without
+  duplicating tasks, and require a fresh handshake on every connection.
+  Keep the existing WebSocket error recovery and wake-gate behavior.
+- WSS plus a token avoids custom cryptography and protects audio and subsequent
+  controls. A token over WS exposes a reusable credential. A signed-only
+  handshake leaves plaintext audio and active relays unprotected. Mutual TLS
+  adds device certificate provisioning without a required v1 benefit.
+- Preserve remote listening after verified bridge identity in protected mode
+  (§7a). Requiring a local wake for every listen would remove ambient greetings.
+  Explicit legacy mode still trusts its peer and cannot protect old boards.
+- Assumptions for approval: one board per bridge; trusted administrative host
+  configuration and LAN time source; the concrete resource limits above suit
+  short home voice turns. A network attacker can still deny discovery/time
+  service. SNTP is not authenticated; time tampering can affect date checks,
+  but cannot replace the pinned trust anchor or expected bridge name.
+- Out of scope: live deployment, private drivers, production credential
+  generation, reflashing, history rewriting, secure boot/flash encryption,
+  certificate revocation infrastructure, and protection from a compromised
+  authorized bridge or a person speaking near a board. Leave low-risk historical
+  addresses/entity/tool names in history; genericize remaining current examples.
+- Deliver separate local commits and ordered inline Git-format patches on one
+  branch. Do not push or open a PR. The local spec revision requires approval;
+  its existence does not authorize implementation.
+
+### Implementation map and validation
+
+- Bridge changes land in `bridge/clawlexa_bridge/` (protocol, server, hub,
+  VAD, audio, TTS, HA, CLI and MCP) and `bridge/tools/voice_agent.py`; share
+  configuration validation rather than duplicating it across entry points.
+  At the pre-hardening baseline, `server.py:120` attaches before hello and
+  `vad.py:40` trusts the received rate.
+- Firmware changes land in `main/ws.c`, `wifi.c`, `main.c`, `mic_gate.c`,
+  Kconfig and CMake wiring. Extract parser, readiness/reassembly and retry
+  decisions into pure C modules. Use the same JSON parser in host tests and
+  firmware, not a test-only parser. Keep the C board's pinout unchanged.
+- Add bridge tests for real loopback WSS success, wrong token, untrusted/expired
+  certificate, wrong expected name, missing/late hello, pre-auth side effects,
+  protected-mode downgrade refusal, Origin rejection and active-device takeover.
+  Generate disposable certificates inside tests; do not contact a deployed host.
+- Add boundary tests for malformed/duplicate JSON, zero/negative/huge audio rates,
+  oversize messages, admission/backlog exhaustion, disconnect during pending
+  work, file cleanup on success/error/cancellation and content-log opt-in.
+  Include exact/unnamed tool calls, warm/memory calls, delegated-call guarding
+  and explicit legacy behavior with fake SDK/tool executors, not paid model calls.
+- Host C tests cover control-looking display text, fragmented/oversize controls,
+  invalid playback fields, pre-welcome mic/control suppression, fresh-handshake
+  recovery, cleared pending wakes and capped WiFi retry scheduling. Mocked IO
+  tests check TLS verification wiring and late-IP link startup.
+- Before implementation delivery, run bridge `.venv/bin/python -m pytest` from
+  `bridge/`; run `cmake -B firmware/tests/host/build -S firmware/tests/host`,
+  `cmake --build firmware/tests/host/build` and
+  `ctest --test-dir firmware/tests/host/build --output-on-failure` from the root.
+  Build both legacy and protected configurations with ESP-IDF v5.4 for ESP32-S3.
+  Report toolchain blockers explicitly; a host pass is not a firmware build.
+- Audit docs/config for generic values and both migration paths. On hardware,
+  the operator must verify valid WSS wake/reply/remote-listen, no microphone output
+  to an untrusted responder, and recovery after AP/time-source outages.
+  These physical checks are rollout prerequisites, not claims this sandbox can
+  establish. Do not flash or contact a board to complete this work.
 
 ## 5. MCP server surface
 
@@ -143,7 +344,8 @@ mic ─▶ ring buffer ─▶ wake-word model ─▶ (on trigger) ─▶ stream 
 ```
 
 **Decided:**
-- Wake word runs on-device, audio only leaves the device after it fires.
+- Wake word runs on-device. Audio leaves after a wake, a tap or a bridge-opened
+  listening window (§7a), subject to link readiness (§4a).
 - STT and TTS run on the bridge (CPU/GPU is free there; keeps firmware lean).
 - Half-duplex for v1 (no barge-in while clawlexa is speaking). Full-duplex
   with echo cancellation is a stretch goal. A wake opens a **multi-turn
@@ -284,10 +486,13 @@ opens a listening window, so answering needs no wake word.
   sessions (see the voice-cost work in Phase 5b).
 - **Bridge-opened listening window (`start_turn`).** A new control frame: the
   bridge tells the device to start streaming as though the wake word had fired.
-  This implements the `listen()` tool deferred in §5, and it is the only firmware
-  change the feature needs — `wake_gate` is untouched (a remote wake raises the
-  same `WAKE_EV_WAKE` as a local one), and the existing conversation window plus
-  `end_turn` re-arms the wake word by itself when nobody answers the greeting.
+  This implements the `listen()` tool deferred in §5; `wake_gate` is untouched
+  (a remote wake raises the same `WAKE_EV_WAKE` as a local one), and the existing
+  conversation window plus `end_turn` re-arms the wake word by itself when
+  nobody answers the greeting.
+  Protected firmware honors this only after bridge identity verification and a
+  completed welcome handshake (§4a). No extra local wake/button is required.
+  Explicit legacy firmware retains the unauthenticated behavior.
 - **Where the pieces live.** The reusable, testable halves — the policy and the
   HA source — live in the bridge package (`presence.py`, `ha.py`); the wiring
   (what to say, when to hand off to the brain) lives in the voice driver
@@ -401,6 +606,10 @@ Nothing in here yet — created as each phase starts.
 
 ## 12. Roadmap
 
+- [ ] **Link and voice-path hardening** (§4a): protected WSS/token mode,
+      explicit legacy migration, exact tool permissions, protocol/resource
+      bounds, transient audio and reconnect recovery. Technical spec awaits
+      approval; no deployment or board changes are authorized by this entry.
 - [x] **Phase 0** — repo + spec
 - [x] **Phase 1** — Hardware bring-up: display "hello" (LVGL/ST77916) + touch
       (CST816); play a WAV from flash through the speaker (PCM5101A DAC); capture
@@ -479,12 +688,13 @@ Nothing in here yet — created as each phase starts.
       bridge-opened listening window (`start_turn`, the `listen()` tool) lets the
       user answer with no wake word. The brain only wakes if they do.
 - [~] **Phase 6d** — Tool-using voice turns: let the agent actually answer "where
-      are we with X" from its vault. Today the voice prompt forbids tool use to
-      keep replies fast, so the brain either guesses or (before the prompt fix)
-      promised to "go and look it up" and then ended the turn, leaving the device
-      to fall asleep on a waiting user. Needs a **holding line + a `working`
-      affordance** (a spoken "let me check" and a distinct crab, since a long
-      pause is indistinguishable from a hang), the conversation window held open
+      are we with X" from its vault. The voice prompt permits lookups; the
+      selected hardening policy makes actual tool access exact and opt-in (§4a).
+      Earlier, the brain promised to "go and look it up" and then ended the turn,
+      leaving the device to fall asleep on a waiting user.
+      Needs a **holding line + a `working` affordance** (a spoken "let me check"
+      and a distinct crab, since a long pause is indistinguishable from a hang),
+      the conversation window held open
       for the duration, and — the bulk of the work — the failure modes: the API
       timing out, the network dropping mid-look-up, a turn that simply runs
       forever, and the token budget running out part-way. Every one of those has
@@ -522,7 +732,15 @@ A single list to make easy to triage; each links to its section above.
 - [x] ~~Device↔bridge transport~~ → WebSocket (binary frames) (§4)
 - [x] ~~Audio codec on wire~~ → 16 kHz mono PCM for v1; Opus later (§4)
 - [x] ~~Device discovery / pairing~~ → mDNS (`_clawlexa._tcp`) with a Kconfig
-      hardcoded fallback; WiFi creds still Kconfig; BT/SoftAP later (§4)
+      hardcoded fallback locates the bridge, not its identity; WiFi creds still
+      Kconfig; BT/SoftAP later (§4)
+- [x] **Decided: protected link** → WSS with pinned bridge trust and a device
+      token; explicit legacy mode, no protected-mode downgrade (§4a)
+- [x] **Decided: bridge bind default** → loopback; explicit insecure-LAN override
+      for unprotected wider binds (§4a)
+- [x] **Decided: hardening scope** → strict parsing/audio validation, bounded
+      messages/admission/backlog, transient audio with retention/content-log
+      opt-ins, reconnect-state cleanup and bounded WiFi retry delay (§4a)
 - [ ] MCP push-notifications mechanism (§5)
 - [x] ~~STT engine default~~ → local `faster-whisper` (cloud later) (§6)
 - [x] ~~TTS engine default~~ → local `Piper` (cloud later) (§6)
@@ -532,11 +750,13 @@ A single list to make easy to triage; each links to its section above.
 - [x] ~~Greeting text~~ → canned, time-of-day; the brain wakes only if the user
       answers (§7a)
 - [x] ~~Bridge-initiated listening~~ → `start_turn` control frame = the `listen()`
-      tool; `wake_gate` unchanged (§7a)
+      tool; verified bridge identity in protected mode, no extra local wake;
+      `wake_gate` unchanged (§7a)
 - [ ] Presence on the MCP surface (a `wait_for_event`) vs voice-driver-only (§7a)
-- [ ] Whether a voice turn may use tools, and what the user hears while it does
-      (§12 Phase 6d). v1 forbids it: one utterance, one reply, no going away and
-      coming back.
+- [x] **Decided: voice tools** → exact named execution permissions by default,
+      built-ins explicitly granted, legacy broad-tools opt-in (§4a). Existing
+      holding lines cover slow lookups; further failure handling remains in
+      Phase 6d (§12).
 - [ ] Wake-word engine: microWakeWord vs ESP-Skainet (§7)
 - [ ] Actual wake word phrase (§7) — and how many, once Phase 4c has measured
       what the CPU budget allows
