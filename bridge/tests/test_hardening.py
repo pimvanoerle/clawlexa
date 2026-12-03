@@ -170,15 +170,23 @@ def test_browser_origin_is_rejected_at_http_handshake():
 
 
 def test_fragmented_pcm_reassembles_samples_and_closed_stream_discards_audio():
+    import struct
+    import wave
+    pcm = struct.pack("<1280h", *range(1000, 2280))
+    captured = []
+    class STT(FakeSTT):
+        def transcribe(self, path):
+            with wave.open(path, "rb") as wav:
+                captured.append(wav.readframes(wav.getnframes()))
+            return super().transcribe(path)
     async def run():
-        stt = FakeSTT("fragmented")
+        stt = STT("fragmented")
         hub = Hub(FakeTTS(), None)
         async with bridge(stt=stt, hub=hub, endpointer_factory=fast_ep) as (url, _):
             async with websockets.connect(url) as ws:
                 await ready(ws)
                 await ws.send('{"type":"audio_end"}')
                 await ws.send(BEGIN)
-                pcm = voiced(4)
                 await ws.send([pcm[:3], pcm[3:]])
                 await ws.send('{"type":"audio_end"}')
                 assert await hub.next_utterance(1) == "fragmented"
@@ -186,6 +194,7 @@ def test_fragmented_pcm_reassembles_samples_and_closed_stream_discards_audio():
                 await ws.send('{"type":"audio_end"}')
         assert len(stt.calls) == 1
     asyncio.run(run())
+    assert captured == [pcm]
 
 
 def test_disconnect_drops_incomplete_capture_without_transcribing():
